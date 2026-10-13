@@ -22,7 +22,8 @@ function page(title: string, body: string): string {
 <link rel="stylesheet" href="${TEXT_FONT_URL}">
 <style>${dashboardCss}</style>
 </head>
-<body><main class="solo">${body}<p class="credit body-small">Powered by <a href="https://rapteck.com/" target="_blank" rel="noopener">Rapteck</a></p></main></body>
+<body><main class="solo">${body}<p class="credit body-small">Powered by <a href="https://rapteck.com/" target="_blank" rel="noopener">Rapteck</a></p></main>
+<script>addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });</script></body>
 </html>`;
 }
 
@@ -36,7 +37,7 @@ export function loginPage(error?: string, hasDemo = false): string {
   <h1 class="headline-small">Performance Journal</h1>
   <p class="body-medium muted">Your own private sports journal: log squash, padel and golf, and your Fitbit adds the heart rate. Sign in with the Google account your Fitbit uses.</p>
   ${error ? `<p class="field-error" role="alert">${esc(error)}</p>` : ""}
-  <a class="btn outlined google" href="/auth/google">${GOOGLE_G}Sign in with Google</a>
+  <a class="btn outlined google" href="/auth/google" onclick="location.replace(this.href); return false">${GOOGLE_G}Sign in with Google</a>
   ${hasDemo ? `<p class="body-small"><a href="/">Just looking? See the demo journal</a></p>` : ""}
 </div>`,
   );

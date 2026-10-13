@@ -169,6 +169,30 @@ test("visitors see the owner's journal as a demo; everything else needs Google s
   assert.equal(state.league.players.length, 6, "the owner's league history is imported once");
 });
 
+test("the owner's email matches however it's written", async () => {
+  const { open } = setup({ OWNER_EMAIL: ' "Bilal.Raja+journal@GoogleMail.com" ' });
+  assert.equal(await signIn(open, "bilalraja@gmail.com"), "/", "no welcome: it's the owner");
+  const state = (await (await open("/api/data")).json()) as { canEdit: boolean; league: { players: string[] } | null };
+  assert.equal(state.canEdit, true);
+  assert.equal(state.league?.players.length, 6, "signing in opens the owner's journal, not a new one");
+});
+
+test("Back and Forward can't show the sign-in page signed in, or your journal signed out", async () => {
+  const { open } = setup();
+  const start = new URL((await open("/auth/google")).headers.get("location")!);
+  const callback = `/oauth/callback?state=${start.searchParams.get("state")}&code=signin:${OWNER}`;
+  await open(callback);
+  assert.equal((await open("/login")).headers.get("location"), "/", "the sign-in page sends you on to your journal");
+  assert.equal((await open("/auth/google")).headers.get("location"), "/");
+  assert.equal((await open(callback)).headers.get("location"), "/", "picking the account again on Google's page lands in the journal");
+
+  const out = await open("/logout");
+  assert.equal(out.headers.get("clear-site-data"), '"cache"', "signing out drops the browser's saved copies of your pages");
+  assert.equal((await open("/login")).status, 200);
+  assert.equal(embedded(await (await open("/")).text()).canEdit, false, "and the journal is read-only again");
+  assert.equal((await open(callback)).status, 400, "an old sign-in link doesn't sign you back in");
+});
+
 test("every account has its own private journal", async () => {
   const { app, kv } = setup();
   const owner = browser(app);

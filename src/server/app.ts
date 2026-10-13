@@ -104,7 +104,8 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   // Every account, the owner's included, uses the cheapest model.
   const modelIds = [DEFAULT_MODEL];
   const aiCap = num(env.AI_MONTHLY_CAP_USD) ?? 2;
-  const ownerEmail = env.OWNER_EMAIL?.trim().toLowerCase() || null;
+  const ownerEmail = canonicalEmail(env.OWNER_EMAIL);
+  const isOwnerEmail = (email: string) => ownerEmail !== null && canonicalEmail(email) === ownerEmail;
 
   const google: OAuthClient | null =
     env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
@@ -143,14 +144,16 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const cookies = parseCookies(req.headers.get("cookie"));
     const isApi = path.startsWith("/api/");
 
-    if (path === "/cron/sync") return cron(req, kv);
-    if (path === "/login") return html(200, loginPage(url.searchParams.get("error") ?? undefined, Boolean(ownerEmail)));
-    if (path === "/auth/google") return startSignIn(url, sign, secure);
-    if (path === "/logout") return redirect("/", [setCookie(SESSION_COOKIE, "", { maxAgeSec: 0, secure })]);
-    if (path === "/oauth/callback") return callback(url, kv, sign, cookies, secure);
-
     const session = sign.open<{ sub?: string; email?: string; name?: string | null }>(cookies[SESSION_COOKIE]);
     const viewer: GoogleIdentity | null = session?.sub && session.email ? { sub: session.sub, email: session.email, name: session.name ?? null } : null;
+
+    if (path === "/cron/sync") return cron(req, kv);
+    // Signed in already (e.g. pressing Back after signing in): straight to the journal, never the sign-in page.
+    if (path === "/login") return viewer ? redirect("/") : html(200, loginPage(url.searchParams.get("error") ?? undefined, Boolean(ownerEmail)));
+    if (path === "/auth/google") return viewer ? redirect("/") : startSignIn(url, sign, secure);
+    if (path === "/logout") return signOut(secure);
+    if (path === "/oauth/callback") return callback(url, kv, sign, cookies, secure, viewer);
+
     const own = viewer ? journalOf(kv, viewer) : null;
     const demo: Journal | null = ownerEmail ? { r: repo(kv, OWNER_PREFIX), owner: true, account: null } : null;
 
@@ -196,7 +199,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   }
 
   function journalOf(kv: Kv, who: GoogleIdentity): Journal {
-    const owner = ownerEmail !== null && who.email === ownerEmail;
+    const owner = isOwnerEmail(who.email);
     return { r: repo(kv, owner ? OWNER_PREFIX : userPrefix(who.sub)), owner, account: who };
   }
 
@@ -241,7 +244,14 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     return startOAuth(url, sign, secure, "health");
   }
 
-  async function callback(url: URL, kv: Kv, sign: Signer, cookies: Record<string, string>, secure: boolean): Promise<Response> {
+  /** Drops the session and the browser's saved copies of your pages, so Back can't show them signed out. */
+  function signOut(secure: boolean): Response {
+    const res = redirect("/", [setCookie(SESSION_COOKIE, "", { maxAgeSec: 0, secure })]);
+    res.headers.set("clear-site-data", '"cache"');
+    return res;
+  }
+
+  async function callback(url: URL, kv: Kv, sign: Signer, cookies: Record<string, string>, secure: boolean, viewer: GoogleIdentity | null): Promise<Response> {
     const clear = setCookie(OAUTH_COOKIE, "", { maxAgeSec: 0, secure });
     const saved = sign.open<{ state: string; verifier: string; purpose?: string }>(cookies[OAUTH_COOKIE]);
     const error = url.searchParams.get("error");
@@ -251,6 +261,8 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         : redirect(flashUrl(`Google didn't connect (${error}).`), [clear]);
     }
     if (!saved || saved.state !== url.searchParams.get("state")) {
+      // Back to Google's account page after signing in, then picking an account again: you're already in.
+      if (!saved && viewer) return redirect("/", [clear]);
       return html(400, messagePage("Sign-in expired", "That sign-in link has expired or didn't come from this app. Try again."), [clear]);
     }
     const code = url.searchParams.get("code") ?? "";
@@ -261,12 +273,11 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       const ttl = SESSION_DAYS * 86_400;
       const session = setCookie(SESSION_COOKIE, sign.seal({ sub: who.sub, email: who.email, name: who.name }, ttl), { maxAgeSec: ttl, secure });
       // A new journal starts by asking for the health data it runs on.
-      return redirect(isNew && who.email !== ownerEmail ? "/?welcome=1" : "/", [clear, session]);
+      return redirect(isNew && !isOwnerEmail(who.email) ? "/?welcome=1" : "/", [clear, session]);
     }
 
-    const session = sign.open<{ sub?: string; email?: string; name?: string | null }>(cookies[SESSION_COOKIE]);
-    if (!session?.sub || !session.email) return redirect("/login", [clear]);
-    const j = journalOf(kv, { sub: session.sub, email: session.email, name: session.name ?? null });
+    if (!viewer) return redirect("/login", [clear]);
+    const j = journalOf(kv, viewer);
     const { token, missingScopes } = await exchangeCode(google!, code, redirectUri(url), saved.verifier);
     await j.r.saveToken(token);
     const message =
@@ -587,7 +598,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const journals: Journal[] = [];
     if (ownerEmail) journals.push({ r: repo(kv, OWNER_PREFIX), owner: true, account: null });
     for (const a of Object.values(await accounts(kv).all())) {
-      if (a.email !== ownerEmail) journals.push({ r: repo(kv, userPrefix(a.sub)), owner: false, account: { sub: a.sub, email: a.email, name: a.name } });
+      if (!isOwnerEmail(a.email)) journals.push({ r: repo(kv, userPrefix(a.sub)), owner: false, account: { sub: a.sub, email: a.email, name: a.name } });
     }
     const results: SyncStatus[] = [];
     for (const j of journals) {
@@ -628,6 +639,14 @@ const monthOf = (t: number) => new Date(t).toISOString().slice(0, 7);
 
 function flashUrl(message: string): string {
   return `/?flash=${encodeURIComponent(message)}`;
+}
+
+/** An email as Google matches it: any case, stray quotes ignored, and Gmail ignores dots and +tags. */
+function canonicalEmail(raw: string | undefined): string | null {
+  const email = raw?.trim().replace(/^["'<\s]+|["'>\s]+$/g, "").toLowerCase();
+  if (!email) return null;
+  const [user, domain] = email.split("@");
+  return domain === "gmail.com" || domain === "googlemail.com" ? `${user.split("+")[0].replace(/\./g, "")}@gmail.com` : email;
 }
 
 function num(v: string | undefined): number | undefined {
