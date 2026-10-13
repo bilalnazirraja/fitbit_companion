@@ -56,6 +56,57 @@ export function buildAuthUrl(clientId: string, redirect: string, state: string, 
   return `${AUTH_URL}?${params}`;
 }
 
+/**
+ * "Sign in with Google": only who you are (openid, email, name). Kept apart from the Health
+ * permissions, because tokens that mix them are refused by the Google Health API.
+ */
+export function buildSignInUrl(clientId: string, redirect: string, state: string, challenge: string): string {
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirect,
+    response_type: "code",
+    scope: "openid email profile",
+    prompt: "select_account",
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  return `${AUTH_URL}?${params}`;
+}
+
+export interface GoogleIdentity {
+  sub: string;
+  email: string;
+  name: string | null;
+}
+
+/** Swaps the sign-in code for the ID token and reads who signed in. */
+export async function signInIdentity(client: OAuthClient, code: string, redirect: string, verifier: string, now = Date.now()): Promise<GoogleIdentity> {
+  const res = await (client.fetch ?? fetch)(TOKEN_URL, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: client.clientId,
+      client_secret: client.clientSecret,
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirect,
+      code_verifier: verifier,
+    }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { id_token?: string; error?: string };
+  if (!res.ok || !body.id_token) throw new Error(`Google sign-in failed: ${body.error ?? res.status}`);
+  // Straight from Google's token endpoint over TLS, so the token's claims can be read without
+  // checking its signature (https://developers.google.com/identity/openid-connect/openid-connect#obtainuserinfo).
+  const claims = JSON.parse(Buffer.from(body.id_token.split(".")[1] ?? "", "base64url").toString("utf8")) as Record<string, unknown>;
+  const issuerOk = claims.iss === "https://accounts.google.com" || claims.iss === "accounts.google.com";
+  if (!issuerOk || claims.aud !== client.clientId || Number(claims.exp) * 1000 < now || typeof claims.sub !== "string") {
+    throw new Error("Google sign-in returned a token that isn't for this app.");
+  }
+  if (claims.email_verified === false || typeof claims.email !== "string") throw new Error("Your Google account's email isn't verified.");
+  return { sub: claims.sub, email: claims.email.toLowerCase(), name: typeof claims.name === "string" ? claims.name : null };
+}
+
 /** Runs the browser consent flow and returns tokens. */
 export async function authorize(client: OAuthClient, port: number): Promise<StoredToken> {
   const redirect = redirectUri(port);

@@ -23,11 +23,11 @@ export const dashboardCss = css;
 // Material Symbols, trimmed to the icons the app uses (the full font is several megabytes).
 // Names must stay in alphabetical order.
 export const ICONS = [
-  "add", "arrow_back", "arrow_forward", "auto_awesome", "bedtime", "bolt", "calendar_month", "chat_bubble", "check", "close",
-  "contrast", "dark_mode", "delete", "edit", "edit_note", "emoji_events", "expand_more", "favorite", "flag", "group",
-  "help", "home", "info", "insights", "key", "light_mode", "link", "logout", "monitor_heart", "padel", "person",
-  "refresh", "schedule", "scoreboard", "settings", "speed", "sports_golf", "sports_tennis", "sync",
-  "sync_problem", "timer", "trending_down", "trending_flat", "trending_up", "watch",
+  "add", "arrow_back", "arrow_forward", "auto_awesome", "bedtime", "bolt", "calendar_month", "chat_bubble", "check",
+  "close", "contrast", "dark_mode", "delete", "edit", "edit_note", "emoji_events", "expand_more", "favorite", "flag",
+  "group", "help", "home", "info", "insights", "key", "light_mode", "link", "logout", "monitor_heart", "padel",
+  "person", "refresh", "remove", "schedule", "scoreboard", "settings", "speed", "sports_golf", "sports_tennis",
+  "sync", "sync_problem", "timer", "trending_down", "trending_flat", "trending_up", "watch",
 ];
 const ICON_FONT_URL =
   "https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..500,0..1,0" +
@@ -49,6 +49,10 @@ export interface AppState {
   hosted: boolean;
   /** Signed in: may log matches, write notes, sync and ask the AI. Visitors only look. */
   canEdit: boolean;
+  /** Who is signed in (null for visitors). */
+  account: { email: string; name: string | null } | null;
+  /** Showing the owner's public demo journal rather than your own. */
+  demo: boolean;
   /** Your name, for the greeting. */
   name: string | null;
   notes: Record<string, Note>;
@@ -105,6 +109,8 @@ export function staticState(data: Dataset): AppState {
     data,
     hosted: false,
     canEdit: false,
+    account: null,
+    demo: false,
     name: data.me?.name ?? null,
     notes: {},
     entries: {},

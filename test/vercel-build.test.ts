@@ -49,7 +49,10 @@ test("the Vercel build serves the app from one bundled function", async () => {
   Object.assign(process.env, {
     KV_REST_API_URL: backend,
     KV_REST_API_TOKEN: "token",
-    APP_PASSWORD: "pw",
+    SESSION_SECRET: "secret",
+    GOOGLE_CLIENT_ID: "client-id",
+    GOOGLE_CLIENT_SECRET: "client-secret",
+    OWNER_EMAIL: "owner@example.com",
     SCORES_URL: `${backend}/scores`,
   });
   const { default: handler } = await import(pathToFileURL(join(fn, "index.mjs")).href);
@@ -65,30 +68,25 @@ test("the Vercel build serves the app from one bundled function", async () => {
 
   const login = await fetch(`${site}/login`);
   assert.equal(login.status, 200);
-  assert.match(await login.text(), /Sign in/);
+  assert.match(await login.text(), /Sign in with Google/);
 
   const home = await fetch(`${site}/`, { redirect: "manual" });
   assert.equal(home.status, 200, "anyone can view");
   const sync = await fetch(`${site}/sync`, { method: "POST" });
   assert.equal(sync.status, 401, "changes need sign-in");
 
-  const signIn = await fetch(`${site}/login`, {
-    method: "POST",
-    redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: "password=pw",
-  });
-  assert.equal(signIn.status, 303);
-  const cookie = signIn.headers.getSetCookie()[0].split(";")[0];
+  const google = await fetch(`${site}/auth/google`, { redirect: "manual" });
+  assert.equal(google.status, 302);
+  assert.match(google.headers.get("location") ?? "", /^https:\/\/accounts\.google\.com\//, "sign-in goes to Google");
 
-  const page = await fetch(`${site}/?flash=Hello%20there`, { headers: { cookie } });
+  const page = await fetch(`${site}/?flash=Hello%20there`);
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /Hello there/, "query string survives the rewrite");
   assert.match(html, /--md-primary/, "bundled stylesheet loaded");
   assert.match(html, /function render\(\)/, "bundled scripts loaded");
-  assert.ok(commands.includes("MSET") && store.has("pj:dataset"), "dataset saved to Redis");
+  assert.ok(commands.includes("MSET") && store.has("pj:dataset"), "the demo's dataset saved to Redis");
 
-  const callback = await fetch(`${site}/oauth/callback?state=x&code=y`, { headers: { cookie } });
+  const callback = await fetch(`${site}/oauth/callback?state=x&code=y`);
   assert.equal(callback.status, 400, "callback routed, and refused without our sign-in state");
 });

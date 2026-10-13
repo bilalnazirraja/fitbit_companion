@@ -187,7 +187,7 @@ function chartCard(m) {
     "div",
     { class: "card wide" },
     cardHead("Heart rate", "monitor_heart"),
-    chartBox(effortChart(m)),
+    zoomable(effortTabs(m), (range) => effortChart(m, range)),
     legend(keys),
     m.timing ? h("p", { class: "body-small muted", style: "margin-top:8px", text: BASIS[m.timing.basis] || "" }) : null,
   );
@@ -416,6 +416,88 @@ function readinessCard(m) {
   );
 }
 
+/**
+ * A chart with tabs above it to zoom into one game, set or stretch of holes: on a phone a whole
+ * match is too much for the width. `tabs` are [label, range]; the first is the whole match.
+ */
+function zoomable(tabs, makeChart) {
+  const holder = h("div", {}, chartBox(makeChart(null)));
+  if (tabs.length < 3) return holder;
+  let current = 0;
+  const row = h("div", { class: "chips zoom-tabs", role: "tablist", "aria-label": "Zoom the chart" });
+  const paint = () =>
+    fill(
+      row,
+      tabs.map(([label], i) =>
+        h(
+          "button",
+          {
+            class: "chip",
+            type: "button",
+            role: "tab",
+            "aria-selected": String(i === current),
+            "aria-pressed": String(i === current),
+            onclick: () => {
+              current = i;
+              paint();
+              fill(holder, chartBox(makeChart(tabs[i][1])));
+              mountCharts();
+            },
+          },
+          label,
+        ),
+      ),
+    );
+  paint();
+  return h("div", {}, row, holder);
+}
+
+/** Zoom ranges for the heart-rate chart, in seconds from the start. */
+function effortTabs(m) {
+  const c = m.chart;
+  const segs = c.segments;
+  const around = ([a, b]) => {
+    const pad = Math.min(60, (b - a) * 0.08);
+    return [a - pad, b + pad];
+  };
+  const tabs = [["Whole match", null]];
+  if (m.sport === "golf") {
+    const holes = m.strokes ? m.strokes.holes : 18;
+    if (holes === 18 && segs.length >= 10) {
+      tabs.push(["Front 9", around([segs[0][0], segs[8][1]])], ["Back 9", around([segs[9][0], segs[segs.length - 1][1]])]);
+    } else if (holes === 18) {
+      // No hole times: halve the round, which is roughly where the turn is.
+      const mid = (c.end - c.start) / 2000;
+      tabs.push(["Front 9 (approx.)", [-60, mid + 60]], ["Back 9 (approx.)", [mid - 60, (c.end - c.start) / 1000 + 60]]);
+    }
+    segs.forEach((seg, k) => tabs.push([`Hole ${k + 1}`, around(seg)]));
+    return tabs;
+  }
+  const part = sportOf(m.sport).part;
+  if (segs.length > 1) segs.forEach((seg, k) => tabs.push([`${part} ${k + 1}`, around(seg)]));
+  return tabs;
+}
+
+/** Zoom ranges for the rally chart: one per game, in the chart's own units. */
+function rallyTabs(sv, m) {
+  const tabs = [["Whole match", null]];
+  if (sv.align && m.chart) {
+    for (const [k, [a, b]] of sv.align.games.entries()) {
+      const pad = Math.min(60_000, (b - a) * 0.08);
+      tabs.push([`Game ${k + 1}`, [a - pad, b + pad]]);
+    }
+  } else {
+    const byGame = new Map();
+    persp(sv).rallies.forEach((r, i) => {
+      const g = byGame.get(r.game) || [i, i + 1];
+      g[1] = i + 1;
+      byGame.set(r.game, g);
+    });
+    for (const [g, [a, b]] of byGame) tabs.push([`Game ${g}`, [a - 0.5, b + 0.5]]);
+  }
+  return tabs;
+}
+
 /** With a point-by-point log: one chart of heart rate (zones, rests) above the score, rally by rally. */
 function rallyCard(m) {
   if (!m.rallies) return null;
@@ -432,7 +514,7 @@ function rallyCard(m) {
     { class: "card wide" },
     cardHead("Rally by rally", "monitor_heart"),
     h("p", { class: "body-small muted", style: "margin:-6px 0 8px", text: "Heart rate and the score through the match. Hover or tap for each rally." }),
-    chartBox(timelineChart(sv, m)),
+    zoomable(rallyTabs(sv, m), (range) => timelineChart(sv, m, range)),
     legend(keys),
     m.timing ? h("p", { class: "body-small muted", style: "margin-top:8px", text: BASIS[m.timing.basis] || "" }) : null,
   );

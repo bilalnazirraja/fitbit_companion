@@ -27,7 +27,7 @@ export interface JournalEntry {
   /** Squash games or padel sets, your score first. Empty for golf. */
   scores: [number, number][];
   golf: StrokeScore | null;
-  /** Squash scored live, point by point: game, who won it ("a" = you), and when. */
+  /** Scored live, point by point: game (squash) or set (padel), who won it ("a" = you), and when. */
   points?: LivePoint[];
   /** The watch workout the times came from, if you picked one. */
   workoutId: string | null;
@@ -96,6 +96,8 @@ export function parseEntry(body: unknown, now: number, existing?: JournalEntry):
     scores = scores.filter(([x, y]) => x !== y);
     if (scores.length === 0) throw new InputError("Finish at least one game before saving.");
   } else {
+    // Padel scored live sends the set scores it worked out plus the points, kept for their times.
+    if (sport === "padel" && Array.isArray(b.points) && b.points.length > 0) points = parsePoints(b.points);
     const rows = Array.isArray(b.scores) ? b.scores : [];
     for (const [i, row] of rows.entries()) {
       const pair = Array.isArray(row) ? row : [];
@@ -159,7 +161,7 @@ function parseGolf(value: unknown): StrokeScore {
     });
   }
   const filled = perHole?.filter((v): v is number => v !== null) ?? [];
-  let strokes = int(g.strokes, holes, 300);
+  let strokes = int(g.strokes, 1, 300);
   if (perHole && filled.length === holes) strokes = filled.reduce((a, v) => a + v, 0);
   if (strokes === null || Number.isNaN(strokes)) throw new InputError("Enter your total strokes.");
   const par = int(g.par, holes * 2, holes * 6);
@@ -170,7 +172,18 @@ function parseGolf(value: unknown): StrokeScore {
     strokes,
     par: par ?? (holes === 9 ? 36 : 72),
     perHole,
+    holeEnds: parseHoleEnds(g.holeEnds, holes),
   };
+}
+
+/** When each hole was finished, for rounds scored live (in order, at most one per hole). */
+function parseHoleEnds(value: unknown, holes: number): number[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const ends = value.map(Number);
+  if (ends.length > holes || ends.some((t, i) => !Number.isFinite(t) || (i > 0 && t < ends[i - 1]))) {
+    throw new InputError("The live round's hole times couldn't be read. Try finishing the round again.");
+  }
+  return ends.map(Math.round);
 }
 
 const personId = (name: string) => `n:${name.toLowerCase()}`;
@@ -200,8 +213,9 @@ export function entryToSession(e: JournalEntry, me: { id: string; name: string }
     segments,
     events: (e.points ?? []).map((p, seq) => ({ seq, segment: p.g, kind: "point" as const, wonBy: p.w, at: p.at })),
     winner: e.sport === "golf" || won === lost ? null : won > lost ? "a" : "b",
-    // Live-scored points reproduce the game scores, so the rally analysis can use them.
-    quality: { logComplete: Boolean(e.points?.length), timing: "live", notes: [] },
+    // Live-scored squash points reproduce the game scores, so the rally analysis can use them.
+    // Padel points only time the sets.
+    quality: { logComplete: e.sport === "squash" && Boolean(e.points?.length), timing: "live", notes: [] },
     ...(e.golf ? { strokes: e.golf } : {}),
     utcOffsetMinutes: e.utcOffsetMinutes,
   };

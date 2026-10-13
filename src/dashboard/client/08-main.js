@@ -1,8 +1,12 @@
 // Start-up: draw the page, then show any message the server passed along (e.g. after connecting Google).
 render();
-if (S.flash) {
-  snack(S.flash, { long: true });
+if (S.flash) snack(S.flash, { long: true });
+// One-off messages in the address (?flash, ?welcome) are dropped, so a reload doesn't repeat them.
+{
   const url = new URL(location.href);
-  url.searchParams.delete("flash");
-  history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  if (url.searchParams.has("flash") || url.searchParams.has("welcome")) {
+    url.searchParams.delete("flash");
+    url.searchParams.delete("welcome");
+    history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  }
 }

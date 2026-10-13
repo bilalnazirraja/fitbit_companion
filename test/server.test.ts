@@ -24,6 +24,14 @@ function fakeInternet(wearable: WearableData) {
     if (url.hostname === "scores.test") return Response.json(JSON.parse(SCORES));
     if (url.href === "https://oauth2.googleapis.com/token") {
       const form = new URLSearchParams(String(init?.body));
+      const code = form.get("code") ?? "";
+      if (code.startsWith("signin:")) {
+        // "Sign in with Google": an ID token for the email in the code (signin:<email>[:<audience>]).
+        const [, email, aud = "client-id"] = code.split(":");
+        const claims = { iss: "https://accounts.google.com", aud, sub: `sub-${email}`, email, email_verified: true, name: email.split("@")[0], exp: 4_102_444_800 };
+        const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+        return Response.json({ id_token: `${part({ alg: "RS256" })}.${part(claims)}.sig`, access_token: "id-at", expires_in: 3600 });
+      }
       if (form.get("grant_type") === "authorization_code" && form.get("code") !== "good-code") {
         return Response.json({ error: "invalid_grant" }, { status: 400 });
       }
@@ -99,7 +107,8 @@ function setup(env: Record<string, string> = {}, extra: { syncBudgetMs?: number;
   const app = createApp({
     kv,
     env: {
-      APP_PASSWORD: "correct horse",
+      SESSION_SECRET: "test-secret",
+      OWNER_EMAIL: OWNER,
       GOOGLE_CLIENT_ID: "client-id",
       GOOGLE_CLIENT_SECRET: "client-secret",
       SCORES_URL: "https://scores.test/api/state",
@@ -109,6 +118,15 @@ function setup(env: Record<string, string> = {}, extra: { syncBudgetMs?: number;
     syncBudgetMs: extra.syncBudgetMs,
   });
   return { app, kv, net, open: browser(app) };
+}
+
+const OWNER = "bilal@example.com";
+
+/** Signs in through the "Sign in with Google" flow; returns where the app sent us afterwards. */
+async function signIn(open: ReturnType<typeof browser>, email: string): Promise<string> {
+  const start = new URL((await open("/auth/google")).headers.get("location")!);
+  const back = await open(`/oauth/callback?state=${start.searchParams.get("state")}&code=signin:${email}`);
+  return back.headers.get("location") ?? "";
 }
 
 async function connect(open: ReturnType<typeof browser>) {
@@ -122,33 +140,103 @@ const reply = async (res: Response) => (await res.json()) as Reply;
 const embedded = (html: string) =>
   JSON.parse(html.match(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/)![1]);
 
-test("anyone can look; only you can change anything", async () => {
+test("visitors see the owner's journal as a demo; everything else needs Google sign-in", async () => {
   const { open } = setup();
   const home = await open("/");
-  assert.equal(home.status, 200, "the journal is public");
+  assert.equal(home.status, 200, "the demo is public");
   const visitor = embedded(await home.text());
   assert.equal(visitor.canEdit, false);
+  assert.equal(visitor.demo, true);
   assert.equal((await open("/api/data")).status, 200);
   assert.equal((await open("/sync", { method: "POST" })).status, 401);
   assert.equal((await open("/api/matches", send("POST", { sport: "squash" }))).status, 401);
   assert.equal((await open("/api/ai", send("POST", { scope: "overview" }))).status, 401, "visitors can't spend on AI");
   assert.equal((await open("/api/workouts?from=0&to=1")).status, 401);
   assert.equal((await open("/connect")).status, 303);
-  assert.equal((await open("/login", form({ password: "wrong" }))).status, 401);
+  assert.match(await (await open("/login")).text(), /Sign in with Google/);
 
-  const ok = await open("/login", form({ password: "correct horse" }));
-  assert.equal(ok.status, 303);
+  const google = new URL((await open("/auth/google")).headers.get("location")!);
+  assert.equal(google.origin, "https://accounts.google.com");
+  assert.equal(google.searchParams.get("scope"), "openid email profile", "signing in asks only who you are, never for health data");
+
+  assert.equal(await signIn(open, OWNER), "/", "the owner goes straight to their journal");
   const page = await (await open("/")).text();
   assert.match(page, /Powered by/);
   const state = embedded(page);
   assert.equal(state.canEdit, true);
-  assert.equal(state.league.players.length, 6, "the league is imported once");
-  assert.equal(state.data.matches.length, 0, "nobody's matches until you say which player you are");
+  assert.equal(state.demo, false);
+  assert.equal(state.account.email, OWNER);
+  assert.equal(state.league.players.length, 6, "the owner's league history is imported once");
+});
+
+test("every account has its own private journal", async () => {
+  const { app, kv } = setup();
+  const owner = browser(app);
+  await signIn(owner, OWNER);
+  await owner("/me", send("POST", { me: "Bilal" }));
+
+  const friend = browser(app);
+  assert.equal(await signIn(friend, "friend@example.com"), "/?welcome=1", "a new account is welcomed and asked for health data");
+  const fresh = (await (await friend("/api/data")).json()) as { canEdit: boolean; data: { matches: unknown[] }; league: unknown; account: { email: string } };
+  assert.equal(fresh.canEdit, true);
+  assert.equal(fresh.account.email, "friend@example.com");
+  assert.equal(fresh.data.matches.length, 0, "a new journal starts empty");
+  assert.equal(fresh.league, null, "the league history is only the owner's");
+  assert.equal((await friend("/me", send("POST", { me: "Usama" }))).status, 400);
+
+  const t = Date.UTC(2026, 9, 1, 15, 0);
+  const saved = await reply(await friend("/api/matches", send("POST", { sport: "padel", startedAt: t, endedAt: t + 80 * 60_000, opponents: ["Hamza", "Saad"], scores: [[6, 2], [6, 3]] })));
+  assert.equal(saved.ok, true, saved.message);
+  assert.equal(saved.state.data.matches.length, 1);
+  assert.ok([...kv.data.keys()].some((k) => k.startsWith("pj:u:sub-friend@example.com:journal")), "stored under the friend's own keys");
+
+  const ownerView = (await (await owner("/api/data")).json()) as { data: { matches: { id: string }[] } };
+  assert.equal(ownerView.data.matches.length, 22);
+  assert.ok(!ownerView.data.matches.some((m) => m.id === saved.id), "the owner can't see the friend's match");
+  const demo = (await (await browser(app)("/api/data")).json()) as { data: { matches: { id: string }[] } };
+  assert.ok(!demo.data.matches.some((m) => m.id === saved.id), "nor can visitors");
+  const friendDemo = (await (await friend("/api/data?demo=1")).json()) as { canEdit: boolean; data: { matches: unknown[] } };
+  assert.equal(friendDemo.canEdit, false, "the friend can look at the demo, read-only");
+  assert.equal(friendDemo.data.matches.length, 22);
+  const ownersMatch = encodeURIComponent(ownerView.data.matches[0].id);
+  assert.equal((await friend(`/api/matches/${ownersMatch}`, { method: "DELETE", headers: { origin: BASE } })).status, 400, "and can't touch the owner's matches");
+
+  const other = browser(app);
+  const start = new URL((await other("/auth/google")).headers.get("location")!);
+  const bad = await other(`/oauth/callback?state=${start.searchParams.get("state")}&code=signin:x@example.com:another-app`);
+  assert.equal(bad.status, 500, "an ID token issued to another app is refused");
+  assert.equal((await other("/sync", post)).status, 401);
+});
+
+test("live padel and golf keep their point and hole times", async () => {
+  const { open } = setup();
+  await signIn(open, "player@example.com");
+  const t = Date.UTC(2026, 9, 2, 15, 0);
+  const points = Array.from({ length: 48 }, (_, i) => ({ g: i < 24 ? 1 : 2, w: i % 3 === 0 ? "b" : "a", at: t + i * 60_000 }));
+  const padel = await reply(await open("/api/matches", send("POST", { sport: "padel", startedAt: t, endedAt: t + 50 * 60_000, opponents: ["A", "B"], scores: [[6, 1], [6, 2]], points })));
+  assert.equal(padel.ok, true, padel.message);
+  const day = t + 86_400_000;
+  const golf = await reply(
+    await open(
+      "/api/matches",
+      send("POST", {
+        sport: "golf",
+        startedAt: day,
+        endedAt: day + 60 * 60_000,
+        golf: { holes: 18, strokes: 13, perHole: [4, 5, 4], holeEnds: [day + 15 * 60_000, day + 30 * 60_000, day + 45 * 60_000] },
+      }),
+    ),
+  );
+  assert.equal(golf.ok, true, golf.message);
+  const round = golf.state.data.matches.find((m: { id: string }) => m.id === golf.id);
+  assert.equal(round.strokes.strokes, 13, "a round stopped after three holes still saves");
+  assert.equal(round.strokes.holeEnds.length, 3);
+  assert.equal(golf.state.entries[padel.id].points.length, 48);
 });
 
 test("a live-scored match joins the rally analysis", async () => {
   const { open } = setup();
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   await open("/me", send("POST", { me: "Bilal" }));
   const t = Date.UTC(2026, 9, 6, 14, 0);
   // 11-9 then 11-4, alternating points so no game ends early.
@@ -179,7 +267,7 @@ test("a live-scored match joins the rally analysis", async () => {
 
 test("only your own matches are kept", async () => {
   const { open, net } = setup();
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   const picked = await reply(await open("/me", send("POST", { me: "Bilal" })));
   assert.equal(picked.ok, true, picked.message);
   const matches = picked.state.data.matches;
@@ -193,7 +281,7 @@ test("only your own matches are kept", async () => {
 
 test("connect Google Health, sync, and get heart rate on your matches", async () => {
   const { open, kv, net } = setup();
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
 
   const start = await open("/connect");
   assert.equal(start.status, 302);
@@ -207,7 +295,7 @@ test("connect Google Health, sync, and get heart rate on your matches", async ()
   const back = await open(`/oauth/callback?state=${again.searchParams.get("state")}&code=good-code`);
   assert.equal(back.status, 303);
   assert.match(decodeURIComponent(back.headers.get("location")!), /Google Health connected/);
-  assert.ok(kv.data.has("pj:token"));
+  assert.ok(kv.data.has("pj:token"), "the owner's journal keeps its original keys");
 
   assert.equal((await open("/me", form({ me: "Usama" }))).status, 303, "the old form post still works");
   const synced = await reply(await open("/sync", post));
@@ -230,7 +318,7 @@ test("connect Google Health, sync, and get heart rate on your matches", async ()
 
 test("log a match with how it felt, then edit and delete it", async () => {
   const { open } = setup();
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   const t = Date.UTC(2026, 9, 1, 15, 0);
   const padel = { sport: "padel", startedAt: t, endedAt: t + 85 * 60_000, utcOffsetMinutes: 300, partner: "Ali", opponents: ["Hamza", "Saad"] };
 
@@ -260,7 +348,7 @@ test("log a match with how it felt, then edit and delete it", async () => {
   const golf = await reply(
     await open("/api/matches", send("POST", { sport: "golf", startedAt: t + 86_400_000, endedAt: t + 86_400_000 + 130 * 60_000, golf: { holes: 9, strokes: 44, par: 36, course: "DHA" } })),
   );
-  assert.deepEqual(golf.state.data.matches.find((m: { id: string }) => m.id === golf.id).strokes, { course: "DHA", holes: 9, strokes: 44, par: 36, perHole: null });
+  assert.deepEqual(golf.state.data.matches.find((m: { id: string }) => m.id === golf.id).strokes, { course: "DHA", holes: 9, strokes: 44, par: 36, perHole: null, holeEnds: null });
 
   const gone = await reply(await open(`/api/matches/${saved.id}`, { method: "DELETE", headers: { origin: BASE } }));
   assert.equal(gone.ok, true);
@@ -276,7 +364,7 @@ test("a logged match gets the heart rate of the watch workout picked for it", as
   const recording = { ...sim.recording, id: "workout-1", start: Math.floor(sim.recording.start), end: Math.floor(sim.recording.end) };
   const wearable: WearableData = { provider: "test", syncedAt: 0, recordings: [recording], heartRate: sim.samples, daily: [] };
   const { open } = setup({}, { wearable });
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   await connect(open);
   await open("/api/settings", send("PUT", { name: "Bilal" }));
 
@@ -310,9 +398,9 @@ test("a logged match gets the heart rate of the watch workout picked for it", as
   assert.equal(m.chart.segments.length, 3, "games placed on the clock");
 });
 
-test("AI insights: asked on request, cached, costed, and stopped at the monthly budget", async () => {
-  const { open, net } = setup({ OPENAI_API_KEY: "sk-test" });
-  await open("/login", form({ password: "correct horse" }));
+test("AI insights: asked on request, cached, costed, and stopped at the monthly cap", async () => {
+  const { open, net } = setup({ OPENAI_API_KEY: "sk-test", AI_MONTHLY_CAP_USD: "0.0005" });
+  await signIn(open, OWNER);
   await open("/me", send("POST", { me: "Bilal" }));
 
   const first = await reply(await open("/api/ai", send("POST", { scope: "overview", sport: "all" })));
@@ -331,11 +419,11 @@ test("AI insights: asked on request, cached, costed, and stopped at the monthly 
   assert.equal(again.cached, true);
   assert.equal(net.openai.length, 1, "the same data isn't paid for twice");
 
-  assert.equal((await open("/api/settings", send("PUT", { aiBudgetUsd: 0.0005 }))).status, 200);
+  assert.equal(first.usage.budgetUsd, 0.0005, "the cap comes from AI_MONTHLY_CAP_USD");
   const data = (await (await open("/api/data")).json()) as { data: { matches: { id: string }[] } };
   const capped = await reply(await open("/api/ai", send("POST", { scope: "match", id: data.data.matches[0].id })));
   assert.equal(capped.ok, false);
-  assert.match(capped.message, /budget/);
+  assert.match(capped.message, /allowance/);
   assert.equal(net.openai.length, 1);
 
   assert.equal((await open("/api/settings", send("PUT", { hrMax: 300 }))).status, 400);
@@ -344,7 +432,7 @@ test("AI insights: asked on request, cached, costed, and stopped at the monthly 
 
 test("without an OpenAI key the AI explains how to switch it on", async () => {
   const { open } = setup();
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   await open("/me", send("POST", { me: "Bilal" }));
   const res = await reply(await open("/api/ai", send("POST", { scope: "overview" })));
   assert.equal(res.ok, false);
@@ -353,7 +441,7 @@ test("without an OpenAI key the AI explains how to switch it on", async () => {
 
 test("a sync that runs out of time resumes where it stopped", async () => {
   const { open } = setup({ ME: "Usama" }, { syncBudgetMs: -1 });
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   await connect(open);
   const first = await reply(await open("/sync", post));
   assert.equal(first.ok, true);
@@ -365,7 +453,8 @@ test("without configuration it only shows setup help", async () => {
   const res = await app(new Request(`${BASE}/`));
   assert.equal(res.status, 503);
   const text = await res.text();
-  assert.match(text, /APP_PASSWORD/);
+  assert.match(text, /SESSION_SECRET/);
+  assert.match(text, /GOOGLE_CLIENT_ID/);
   assert.match(text, /Upstash for Redis/);
   const manifest = await app(new Request(`${BASE}/manifest.webmanifest`));
   assert.equal(manifest.status, 200, "the home-screen manifest needs no sign-in");
@@ -381,7 +470,7 @@ test("nightly sync needs the cron secret", async () => {
 
 test("cross-site requests that change things are rejected", async () => {
   const { open } = setup();
-  await open("/login", form({ password: "correct horse" }));
+  await signIn(open, OWNER);
   assert.equal((await open("/sync", { method: "POST", headers: { origin: "https://evil.example" } })).status, 403);
   const del = await open("/api/matches/x", { method: "DELETE", headers: { origin: "https://evil.example" } });
   assert.equal(del.status, 403);

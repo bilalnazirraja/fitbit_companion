@@ -31,8 +31,59 @@ function greeting() {
   return S.name ? `${part}, ${S.name}` : part;
 }
 
+/** Set once from the address after a first sign-in (?welcome=1). */
+const WELCOME = new URLSearchParams(location.search).has("welcome");
+
 function setupCards() {
   const cards = [];
+  if (HOSTED && S.demo) {
+    cards.push(
+      h(
+        "div",
+        { class: "card accent" },
+        h(
+          "div",
+          { class: "banner" },
+          icon("info"),
+          h(
+            "div",
+            { class: "stack", style: "gap:8px" },
+            h("h2", { class: "title-medium", text: S.account ? "You're looking at the demo journal" : "This is a demo journal" }),
+            h("p", {
+              class: "body-medium muted",
+              text: S.account
+                ? "Your own journal is private to you."
+                : "Start your own: sign in with the Google account your Fitbit uses. Your journal is private to you, and nobody else can see it.",
+            }),
+            h("div", {}, S.account ? h("a", { class: "btn filled", href: "/" }, "Back to my journal") : h("a", { class: "btn filled", href: "/login" }, icon("key"), "Start my journal")),
+          ),
+        ),
+      ),
+    );
+  }
+  if (EDIT && WELCOME && S.google && !S.google.connected) {
+    cards.push(
+      h(
+        "div",
+        { class: "card accent" },
+        h(
+          "div",
+          { class: "banner" },
+          icon("favorite"),
+          h(
+            "div",
+            { class: "stack", style: "gap:8px" },
+            h("h2", { class: "title-medium", text: `Welcome${S.name ? `, ${S.name}` : ""}! Let's connect your health data` }),
+            h("p", {
+              class: "body-medium muted",
+              text: "The journal reads your Fitbit workouts, heart rate, resting heart rate, HRV and sleep from Google Health (read-only). Google will ask you to allow it: tick all three boxes.",
+            }),
+            h("div", { class: "row wrap" }, h("a", { class: "btn filled", href: "/connect" }, icon("link"), "Connect my health data"), h("a", { class: "btn text", href: href("log") }, "Later")),
+          ),
+        ),
+      ),
+    );
+  }
   if (S.data.demo) {
     cards.push(
       h(
@@ -71,7 +122,7 @@ function setupCards() {
       ),
     );
   }
-  if (EDIT && S.google && S.google.configured && !S.google.connected) {
+  if (EDIT && !WELCOME && S.google && S.google.configured && !S.google.connected) {
     cards.push(
       h(
         "div",

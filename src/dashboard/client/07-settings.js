@@ -106,7 +106,6 @@ function watchCard() {
 function aiSettingsCard() {
   const ai = S.ai;
   const u = ai.usage;
-  const budget = h("input", { type: "number", inputmode: "decimal", min: "0", max: "500", step: "0.5", value: String(u.budgetUsd) });
   return h(
     "div",
     { class: "card half" },
@@ -131,35 +130,8 @@ function aiSettingsCard() {
       { class: "body-small muted", style: "margin-top:8px" },
       `${int(u.month.requests)} answer${u.month.requests === 1 ? "" : "s"} this month · ${int(u.month.input)} tokens in, ${int(u.month.output)} out. All time ${money(u.total.costUsd)}.`,
     ),
-    h("h3", { class: "title-small", style: "margin:20px 0 8px", text: "Model" }),
-    h(
-      "div",
-      { class: "choices" },
-      ai.models.map((m) =>
-        h(
-          "button",
-          {
-            class: "choice",
-            type: "button",
-            "aria-pressed": String(m.id === u.model),
-            onclick: () => m.id !== u.model && saveSettings({ aiModel: m.id }, `AI model: ${m.label}.`),
-          },
-          icon(m.id === u.model ? "check" : "auto_awesome"),
-          h(
-            "span",
-            { class: "li-body" },
-            h("span", { class: "title-small", style: "display:block", text: m.label }),
-            h("span", { class: "body-small", style: "display:block;opacity:0.8", text: `${m.note} · about ${money(answerCost(m))} an answer` }),
-          ),
-        ),
-      ),
-    ),
-    h(
-      "div",
-      { class: "row", style: "margin-top:20px;align-items:flex-start" },
-      h("div", { style: "flex:1;min-width:0" }, field("Monthly budget (US$)", budget, "AI requests stop for the month once this is spent.")),
-      h("button", { class: "btn tonal", type: "button", style: "margin-top:8px", text: "Save", onclick: () => saveSettings({ aiBudgetUsd: Number(budget.value) }) }),
-    ),
+    h("p", { class: "body-small muted", style: "margin-top:16px", text: "Answers come from GPT-5.6 Luna, OpenAI's cheapest model (about $0.0007 an answer)." }),
+    h("p", { class: "body-small muted", style: "margin-top:16px", text: `Each account can spend up to ${money(u.budgetUsd)} a month on AI answers; the allowance resets on the 1st.` }),
   );
 }
 
@@ -249,7 +221,8 @@ function accountCard() {
     "div",
     { class: "card half" },
     cardHead("Account", "key"),
-    h("p", { class: "body-medium muted", text: "Your data lives in your own Upstash database. Signing out ends this device's session." }),
-    h("div", { class: "card-foot" }, h("a", { class: "btn outlined", href: "/logout" }, icon("logout"), "Sign out")),
+    S.account ? h("p", { class: "body-medium", text: `Signed in with Google as ${S.account.email}.` }) : null,
+    h("p", { class: "body-small muted", style: "margin-top:6px", text: "Your journal is private to your account: nobody else can see it, and you can't see theirs." }),
+    h("div", { class: "card-foot" }, h("a", { class: "btn outlined", href: "/logout" }, icon("logout"), "Sign out"), h("a", { class: "btn text", href: "/?demo=1" }, "See the demo journal")),
   );
 }

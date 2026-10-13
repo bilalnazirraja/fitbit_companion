@@ -46,6 +46,8 @@ export interface StrokeScore {
   par: number;
   /** Strokes on each hole when entered hole by hole; null where left blank. */
   perHole: (number | null)[] | null;
+  /** When each hole was finished, for rounds scored live. */
+  holeEnds?: number[] | null;
 }
 
 export interface Session {

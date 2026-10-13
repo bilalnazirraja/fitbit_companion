@@ -197,6 +197,23 @@ function chartData(
   if (ctx.alignment) {
     segments = ctx.alignment.games.map((g) => [sec(g.start), sec(g.end)]);
     rests = ctx.alignment.breaks.map((b) => [sec(b.start), sec(b.end)]);
+  } else if (s.sport === "padel" && s.events.some((e) => e.at !== undefined)) {
+    // Scored live: each set runs from the end of the one before to its last point.
+    let from = window.start;
+    for (const g of s.segments) {
+      const times = s.events.filter((e) => e.segment === g.index && e.at !== undefined).map((e) => e.at!);
+      if (times.length === 0) continue;
+      const to = Math.max(...times);
+      segments.push([sec(from), sec(to)]);
+      from = to;
+    }
+  } else if (s.sport === "golf" && s.strokes?.holeEnds?.length) {
+    // Scored live: each hole runs from the end of the one before.
+    let from = window.start;
+    for (const end of s.strokes.holeEnds) {
+      segments.push([sec(from), sec(end)]);
+      from = end;
+    }
   } else if (s.sport === "padel" && s.segments.length > 1) {
     // Sets in proportion to the games in each: changeovers make the breaks hard to see in HR.
     const games = s.segments.map((g) => g.scoreA + g.scoreB);

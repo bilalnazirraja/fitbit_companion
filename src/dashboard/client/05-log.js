@@ -1,4 +1,5 @@
-// Log a match: sport, when (a watch workout, or typed), who, the score, and how it felt.
+// Log a match. First: which sport, and are you playing now (live scoring, see 05b-live.js) or did
+// you already play (this form: rough start and finish times, who, the score, how it felt).
 // The form keeps a draft in memory, so leaving and coming back doesn't lose what was typed.
 
 let draft = null;
@@ -10,12 +11,93 @@ let golfHost = null;
 let workoutsRequest = 0;
 let saving = false;
 
+let chooserSport = null;
+
 PAGES.log = (r) => {
   if (!EDIT) return notFoundView("Sign in to log a match.");
-  if (r.id && !S.entries[r.id]) return notFoundView("Only matches you logged in the app can be edited.");
-  const key = r.id || "";
+  if (!r.id) return chooserView();
+  if (!S.entries[r.id]) return notFoundView("Only matches you logged in the app can be edited.");
+  return formView(r.id, null);
+};
+
+/** The form for a match already played, reached from the chooser: #/played/<sport>. */
+PAGES.played = (r) => {
+  if (!EDIT) return notFoundView("Sign in to log a match.");
+  return formView(null, SPORT[r.id] ? r.id : "squash");
+};
+
+function chooserView() {
+  const live = typeof loadLive === "function" ? loadLive() : null;
+  const pick = (k) => {
+    chooserSport = k;
+    render();
+  };
+  const sport = chooserSport;
+  const big = (label, sub, ic, onclick, pressed) =>
+    h(
+      "button",
+      { class: "choice big-choice", type: "button", "aria-pressed": String(Boolean(pressed)), onclick },
+      icon(ic),
+      h("span", { class: "li-body" }, h("span", { class: "title-medium", style: "display:block", text: label }), sub ? h("span", { class: "body-small", style: "display:block;opacity:0.8", text: sub }) : null),
+    );
+  return {
+    full: true,
+    close: () => {
+      chooserSport = null;
+      location.hash = previousHash || "#/";
+    },
+    title: "Log a match",
+    body: [
+      h(
+        "div",
+        { class: "stack" },
+        live
+          ? h(
+              "a",
+              { class: "card accent link", href: href("live", live.sport || "squash"), style: "display:flex;gap:12px;align-items:center" },
+              icon("timer"),
+              h("span", { class: "li-body" }, h("span", { class: "title-medium", style: "display:block", text: "Carry on with your live match" }), h("span", { class: "body-small", text: `${sportOf(live.sport || "squash").label} · started ${dfTime.format(live.startedAt)}` })),
+              icon("arrow_forward"),
+            )
+          : null,
+        h("h2", { class: "title-small muted", text: "Which sport?" }),
+        h("div", { class: "choices" }, SPORT_KEYS.map((k) => big(SPORT[k].label, null, sport === k ? "check" : SPORT[k].icon, () => pick(k), sport === k))),
+        sport
+          ? [
+              h("h2", { class: "title-small muted", style: "margin-top:8px", text: "Are you playing now?" }),
+              h(
+                "div",
+                { class: "choices" },
+                big(
+                  "Playing now",
+                  sport === "golf" ? "Enter your strokes after each hole as you go." : "Tap who wins each point as you play.",
+                  "timer",
+                  () => {
+                    chooserSport = null;
+                    go("live", sport);
+                  },
+                ),
+                big(
+                  "Already played",
+                  "Enter the score and roughly when you started and finished. Your Fitbit workout fills in the exact times.",
+                  "edit_note",
+                  () => {
+                    chooserSport = null;
+                    go("played", sport);
+                  },
+                ),
+              ),
+            ]
+          : null,
+      ),
+    ],
+  };
+}
+
+function formView(id, sport) {
+  const key = id || `new:${sport}`;
   if (!draft || draftFor !== key) {
-    draft = newDraft(r.id);
+    draft = newDraft(id, sport);
     draftFor = key;
   }
   formHost = h("div", { class: "log-form" });
@@ -23,7 +105,7 @@ PAGES.log = (r) => {
   return {
     full: true,
     close: closeForm,
-    title: r.id ? "Edit match" : "Log a match",
+    title: id ? "Edit match" : `${sportOf(draft.sport).label}: already played`,
     actions: [h("button", { class: "btn filled small", type: "button", text: "Save", onclick: saveDraft })],
     body: [formHost],
     mounted: () => {
@@ -36,7 +118,7 @@ const hhmm = (d) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinu
 const emptyRows = (sport) => Array.from({ length: sport === "padel" ? 2 : 3 }, () => ["", ""]);
 const emptyGolf = () => ({ course: "", holes: 18, strokes: "", par: "", perHole: [], showHoles: false });
 
-function newDraft(id) {
+function newDraft(id, chosenSport) {
   const base = { dirty: false, workouts: [], workoutsState: "idle", workoutsMessage: "" };
   if (id) {
     const e = S.entries[id];
@@ -49,8 +131,10 @@ function newDraft(id) {
       sport: e.sport,
       date: dayKey(e.startedAt),
       time: hhmm(new Date(e.startedAt)),
-      minutes: String(Math.round((e.endedAt - e.startedAt) / 60_000)),
+      end: hhmm(new Date(e.endedAt)),
       workoutId: e.workoutId,
+      points: e.points || null,
+      holeEnds: (e.golf && e.golf.holeEnds) || null,
       opponent: e.sport === "squash" ? e.opponents[0] || "" : "",
       partner: e.partner || "",
       opp1: e.sport === "padel" ? e.opponents[0] || "" : "",
@@ -71,18 +155,20 @@ function newDraft(id) {
       text: note ? note.text : "",
     };
   }
-  const last = prefs.get("lastSport");
-  const sport = SPORT[last] ? last : "squash";
-  const minutes = SPORT[sport].minutes;
-  const start = new Date(Math.floor((Date.now() - minutes * 60_000) / 300_000) * 300_000);
+  const sport = SPORT[chosenSport] ? chosenSport : "squash";
+  // Just finished: a typical match for this sport ending now, rounded to 5 minutes.
+  const end = new Date(Math.floor(Date.now() / 300_000) * 300_000);
+  const start = new Date(end.getTime() - SPORT[sport].minutes * 60_000);
   return {
     ...base,
     id: null,
     sport,
     date: dayKey(start.getTime()),
     time: hhmm(start),
-    minutes: String(minutes),
+    end: hhmm(end),
     workoutId: null,
+    points: null,
+    holeEnds: null,
     opponent: "",
     partner: "",
     opp1: "",
@@ -101,8 +187,9 @@ function formSection(title, iconName, ...content) {
 
 function renderForm() {
   if (!formHost || !draft) return;
-  fill(formHost, 
-    sportSection(),
+  fill(
+    formHost,
+    draft.id ? sportSection() : null,
     whenSection(),
     whoSection(),
     draft.sport === "golf" ? golfSection() : scoreSection(),
@@ -141,15 +228,6 @@ function sportSection() {
   return formSection(
     "Sport",
     "sports_tennis",
-    draft.sport === "squash" && !draft.id
-      ? h(
-          "a",
-          { class: "card tonal link", href: href("live"), style: "display:flex;gap:12px;align-items:center;margin-bottom:12px" },
-          icon("timer"),
-          h("span", { class: "li-body" }, h("span", { class: "title-small", style: "display:block", text: "Score it live, point by point" }), h("span", { class: "body-small muted", text: "Tap who won each point while you play: it feeds the pressure and momentum analysis." })),
-          icon("arrow_forward"),
-        )
-      : null,
     h(
       "div",
       { class: "segmented", role: "group", "aria-label": "Sport" },
@@ -166,9 +244,7 @@ function sportSection() {
 }
 
 function setDraftSport(k) {
-  if (draft.sport === k) return;
-  const typicalLength = draft.minutes === String(SPORT[draft.sport].minutes);
-  if (typicalLength && !draft.workoutId) draft.minutes = String(SPORT[k].minutes);
+  if (draft.sport === k || draft.points || draft.holeEnds) return;
   if (draft.scores.every(([a, b]) => a === "" && b === "")) draft.scores = emptyRows(k);
   draft.sport = k;
   draft.dirty = true;
@@ -204,15 +280,12 @@ function whenSection() {
       unlink();
     },
   });
-  const minutes = h("input", {
-    type: "number",
-    inputmode: "numeric",
-    min: "5",
-    max: "480",
-    step: "5",
-    value: draft.minutes,
+  const end = h("input", {
+    type: "time",
+    value: draft.end,
+    required: true,
     oninput: (e) => {
-      draft.minutes = e.target.value;
+      draft.end = e.target.value;
       unlink();
     },
   });
@@ -221,7 +294,8 @@ function whenSection() {
   return formSection(
     "When",
     "schedule",
-    h("div", { class: "fields" }, h("div", { class: "wide" }, field("Date", date)), field("Started", time), field("Minutes played", minutes)),
+    h("div", { class: "fields" }, h("div", { class: "wide" }, field("Date", date)), field("Started (roughly)", time), field("Finished (roughly)", end)),
+    h("p", { class: "field-help", style: "margin:8px 4px 0", text: "Rough times are fine: they're matched to your Fitbit workout when it syncs." }),
     workoutsHost,
   );
 }
@@ -322,7 +396,7 @@ function pickWorkout(w, automatic) {
   draft.workoutId = w.id;
   draft.date = dayKey(w.start);
   draft.time = hhmm(new Date(w.start));
-  draft.minutes = String(Math.max(5, Math.round((w.end - w.start) / 60_000)));
+  draft.end = hhmm(new Date(w.end));
   if (!automatic) draft.dirty = true;
   renderForm();
 }
@@ -378,6 +452,14 @@ function whoSection() {
 
 // ---------- score ----------
 function scoreSection() {
+  if (draft.points && draft.sport === "squash") {
+    return formSection(
+      "Score",
+      "scoreboard",
+      h("p", { class: "body-medium muted", style: "margin-bottom:8px", text: "Scored live, point by point, so the score comes from the points." }),
+      h("div", { class: "score-chips" }, draft.scores.map(([a, b]) => h("span", { class: `score-chip${Number(a) > Number(b) ? " won" : ""}`, text: `${a}–${b}` }))),
+    );
+  }
   const sp = SPORT[draft.sport];
   resultHost = h("div", { class: "result-line" });
   paintResult();
@@ -594,25 +676,29 @@ function buildPayload() {
   const [hh, mm] = (draft.time || "").split(":").map(Number);
   if (!y || !Number.isFinite(hh)) return "Enter the date and the time you started.";
   const start = new Date(y, mo - 1, d, hh, mm || 0);
-  const minutes = Number(draft.minutes);
-  if (!Number.isFinite(minutes) || minutes < 5) return "Enter how many minutes you played.";
+  const [eh, em] = (draft.end || "").split(":").map(Number);
+  if (!Number.isFinite(eh)) return "Enter roughly when you finished.";
+  const end = new Date(y, mo - 1, d, eh, em || 0);
+  // Finishing "earlier" than the start means it ran past midnight.
+  if (end <= start) end.setDate(end.getDate() + 1);
   const base = {
     id: draft.id || undefined,
     sport: draft.sport,
     startedAt: start.getTime(),
-    endedAt: start.getTime() + minutes * 60_000,
+    endedAt: end.getTime(),
     utcOffsetMinutes: -start.getTimezoneOffset(),
     workoutId: draft.workoutId,
     note: { text: draft.text, rpe: draft.rpe },
   };
-  if (draft.sport === "squash") return { ...base, opponents: [draft.opponent], scores: draft.scores };
-  if (draft.sport === "padel") return { ...base, partner: draft.partner, opponents: [draft.opp1, draft.opp2], scores: draft.scores };
+  const points = draft.points ? { points: draft.points } : {};
+  if (draft.sport === "squash") return { ...base, ...points, opponents: [draft.opponent], scores: draft.scores };
+  if (draft.sport === "padel") return { ...base, ...points, partner: draft.partner, opponents: [draft.opp1, draft.opp2], scores: draft.scores };
   const g = draft.golf;
   return {
     ...base,
     opponents: draft.players.split(",").map((x) => x.trim()).filter(Boolean),
     scores: [],
-    golf: { course: g.course, holes: g.holes, strokes: g.strokes, par: g.par, perHole: g.showHoles ? g.perHole.slice(0, g.holes) : [] },
+    golf: { course: g.course, holes: g.holes, strokes: g.strokes, par: g.par, perHole: g.showHoles ? g.perHole.slice(0, g.holes) : [], holeEnds: draft.holeEnds },
   };
 }
 

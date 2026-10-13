@@ -13,5 +13,5 @@ const app = createApp({ kv, env: process.env, log: (m) => console.log(m) });
 
 createServer(toNodeHandler(app)).listen(port, () => {
   console.log(`Performance Journal: http://localhost:${port}`);
-  if (!process.env.APP_PASSWORD) console.log("Set APP_PASSWORD in .env to sign in.");
+  if (!process.env.SESSION_SECRET) console.log("Set SESSION_SECRET and your Google client in .env to sign in.");
 });

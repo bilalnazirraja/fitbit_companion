@@ -251,7 +251,7 @@ function niceTicks(lo, hi, count) {
  * and the line over a fading fill. `points` are [x, bpm] in the chart's own x units; a gap longer
  * than `maxGap` breaks the line. Returns the bpm nearest to an x, or null in a gap.
  */
-function hrPanel(root, { points, X, top, height, left, right, W, maxGap }) {
+function hrPanel(root, plot, { points, X, top, height, left, right, W, maxGap }) {
   const vals = points.map((p) => p[1]);
   const lo = Math.floor((Math.min(...vals) - 6) / 10) * 10;
   const hi = Math.ceil((Math.max(...vals) + 6) / 10) * 10;
@@ -264,7 +264,7 @@ function hrPanel(root, { points, X, top, height, left, right, W, maxGap }) {
       const a = Math.max(lo, floors[k] * hrMax);
       const b = Math.min(hi, floors[k + 1] * hrMax);
       if (b <= a) continue;
-      root.append(s("rect", { x: left, y: Y(b), width, height: Y(a) - Y(b), style: `fill:var(--z${k + 1});opacity:0.09` }));
+      plot.append(s("rect", { x: left, y: Y(b), width, height: Y(a) - Y(b), style: `fill:var(--z${k + 1});opacity:0.09` }));
       if (Y(a) - Y(b) > 12) root.append(s("text", { x: W - 2, y: (Y(a) + Y(b)) / 2, class: "tick", "text-anchor": "end", "dominant-baseline": "middle", text: `Z${k + 1}` }));
     }
   }
@@ -301,8 +301,8 @@ function hrPanel(root, { points, X, top, height, left, right, W, maxGap }) {
   const base = top + height;
   for (const r of runs.filter((x) => x.length > 1)) {
     const line = r.map(([t, v], i) => `${i ? "L" : "M"}${X(t).toFixed(1)},${Y(v).toFixed(1)}`).join("");
-    root.append(s("path", { d: `${line}L${X(r[r.length - 1][0]).toFixed(1)},${base}L${X(r[0][0]).toFixed(1)},${base}Z`, fill: `url(#${id})` }));
-    root.append(s("path", { d: line, fill: "none", style: "stroke:var(--c-hr);stroke-width:2;stroke-linejoin:round;stroke-linecap:round" }));
+    plot.append(s("path", { d: `${line}L${X(r[r.length - 1][0]).toFixed(1)},${base}L${X(r[0][0]).toFixed(1)},${base}Z`, fill: `url(#${id})` }));
+    plot.append(s("path", { d: line, fill: "none", style: "stroke:var(--c-hr);stroke-width:2;stroke-linejoin:round;stroke-linecap:round" }));
   }
   return (x) => {
     let best = null;
@@ -318,8 +318,26 @@ function hrPanel(root, { points, X, top, height, left, right, W, maxGap }) {
   };
 }
 
-/** Heart rate (with zones) over the match, with games or sets marked. */
-function effortChart(m) {
+/** A group whose drawing is clipped to the plot area, so a zoomed-in chart stays inside its axes. */
+function plotArea(root, x, width, height) {
+  const id = `clip${++uid}`;
+  root.append(s("defs", {}, s("clipPath", { id }, s("rect", { x, y: 0, width, height }))));
+  const g = s("g", { "clip-path": `url(#${id})` });
+  root.append(g);
+  return g;
+}
+
+/** Minute ticks that suit the visible stretch: every 2, 5, 10, 15 or 30 minutes. */
+function minuteTicks(fromMin, toMin) {
+  const span = toMin - fromMin;
+  const every = span > 150 ? 30 : span > 60 ? 15 : span > 25 ? 5 : span > 8 ? 2 : 1;
+  const out = [];
+  for (let m = Math.max(0, Math.ceil(fromMin / every) * every); m <= toMin; m += every) out.push(m);
+  return out;
+}
+
+/** Heart rate (with zones) over the match, with games or sets marked. `range` zooms to [from, to] seconds. */
+function effortChart(m, range) {
   const c = m.chart;
   const sp = sportOf(m.sport);
   return (W) => {
@@ -328,33 +346,33 @@ function effortChart(m) {
     const hrH = 180;
     const H = top + hrH + 22;
     const span = (c.end - c.start) / 1000;
-    const x0 = Math.min(0, c.hr[0][0]);
-    const x1 = Math.max(span, c.hr[c.hr.length - 1][0]);
+    const x0 = range ? range[0] : Math.min(0, c.hr[0][0]);
+    const x1 = range ? range[1] : Math.max(span, c.hr[c.hr.length - 1][0]);
     const iw = Math.max(40, W - pad.l - pad.r);
     const X = (sec) => pad.l + ((sec - x0) / (x1 - x0)) * iw;
     const root = svgRoot(W, H, "Heart rate during the match");
     const bottom = top + hrH;
+    const plot = plotArea(root, pad.l, iw, H);
 
     // Outside the match (warm-up, cool-down) is dimmed; rests between games are shaded.
     for (const [a, b] of [
       [x0, 0],
       [span, x1],
     ]) {
-      if (b > a) root.append(s("rect", { x: X(a), y: top, width: X(b) - X(a), height: hrH, style: "fill:var(--rest)" }));
+      if (b > a) plot.append(s("rect", { x: X(a), y: top, width: X(b) - X(a), height: hrH, style: "fill:var(--rest)" }));
     }
-    for (const [a, b] of c.rests) root.append(s("rect", { x: X(a), y: top, width: Math.max(1, X(b) - X(a)), height: hrH, style: "fill:var(--rest)" }));
+    for (const [a, b] of c.rests) plot.append(s("rect", { x: X(a), y: top, width: Math.max(1, X(b) - X(a)), height: hrH, style: "fill:var(--rest)" }));
     c.segments.forEach(([a, b], k) => {
       const sc = m.score[k];
-      const wide = X(b) - X(a) > 64;
+      const px = X(b) - X(a);
+      const wide = px > 64;
       const label = `${sp.part.charAt(0)}${k + 1}${wide && sc ? ` · ${sc[0]}–${sc[1]}` : ""}`;
-      root.append(s("text", { x: (X(a) + X(b)) / 2, y: top - 8, class: "label", "text-anchor": "middle", text: label }));
-      if (k > 0) root.append(s("line", { x1: X(a), x2: X(a), y1: top, y2: bottom, class: "grid-line", "stroke-dasharray": "3 3" }));
+      if (px > 20) plot.append(s("text", { x: (X(a) + X(b)) / 2, y: top - 8, class: "label", "text-anchor": "middle", text: label }));
+      if (k > 0) plot.append(s("line", { x1: X(a), x2: X(a), y1: top, y2: bottom, class: "grid-line", "stroke-dasharray": "3 3" }));
     });
-    const hrAt = hrPanel(root, { points: c.hr, X, top, height: hrH, left: pad.l, right: pad.r, W, maxGap: 60 });
+    const hrAt = hrPanel(root, plot, { points: c.hr, X, top, height: hrH, left: pad.l, right: pad.r, W, maxGap: 60 });
 
-    const total = span / 60;
-    const every = total > 150 ? 30 : total > 60 ? 15 : total > 25 ? 5 : 2;
-    for (let mnt = 0; mnt * 60 <= x1; mnt += every) {
+    for (const mnt of minuteTicks(x0 / 60, x1 / 60)) {
       root.append(s("text", { x: X(mnt * 60), y: H - 6, class: "tick", "text-anchor": "middle", text: `${mnt}′` }));
     }
 
@@ -653,8 +671,8 @@ function persp(sv) {
   };
 }
 
-/** Score, pressure and heart rate on one time axis, rally by rally. */
-function timelineChart(sv, match) {
+/** Score, pressure and heart rate on one time axis, rally by rally. `range` zooms in (same units as the x axis). */
+function timelineChart(sv, match, range) {
   const al = sv.align;
   const P = persp(sv);
   const rallies = P.rallies;
@@ -697,24 +715,26 @@ function timelineChart(sv, match) {
       gameT = gameT.filter(Boolean);
       restT = [];
     }
+    if (range) [t0, t1] = range;
     const X = (t) => m.l + ((t - t0) / (t1 - t0)) * iw;
     const T = (px) => t0 + ((px - m.l) / iw) * (t1 - t0);
+    const plot = plotArea(root, m.l, iw, H);
 
     // Warm-up and cool-down are dimmed and rests between games shaded, as on the heart-rate chart.
-    const outside = hasHr ? [[t0, al.window[0]], [al.window[1], t1]] : [];
+    const outside = hasHr ? [[al.window[0] - 2 * 60_000, al.window[0]], [al.window[1], al.window[1] + 2 * 60_000]] : [];
     for (const [a, b] of [...outside, ...restT]) {
-      if (b > a) root.append(s("rect", { x: X(a), y: top, width: Math.max(1, X(b) - X(a)), height: bottom - top, style: "fill:var(--rest)" }));
+      if (b > a) plot.append(s("rect", { x: X(a), y: top, width: Math.max(1, X(b) - X(a)), height: bottom - top, style: "fill:var(--rest)" }));
     }
     gameT.forEach(([a, b], k) => {
       const g = P.games[k];
       if (!g) return;
       const wide = X(b) - X(a) > 70;
-      root.append(s("text", { x: (X(a) + X(b)) / 2, y: top - 9, class: "label", "text-anchor": "middle", text: wide ? `Game ${k + 1} · ${g[0]}–${g[1]}` : `G${k + 1}` }));
-      if (k > 0 && !hasHr) root.append(s("line", { x1: X(a), x2: X(a), y1: top, y2: bottom, class: "grid-line" }));
+      plot.append(s("text", { x: (X(a) + X(b)) / 2, y: top - 9, class: "label", "text-anchor": "middle", text: wide ? `Game ${k + 1} · ${g[0]}–${g[1]}` : `G${k + 1}` }));
+      if (k > 0 && !hasHr) plot.append(s("line", { x1: X(a), x2: X(a), y1: top, y2: bottom, class: "grid-line" }));
     });
 
     const hrAt = hasHr
-      ? hrPanel(root, { points: series.filter(([t]) => t >= t0 && t <= t1), X, top, height: hrH, left: m.l, right: m.r, W, maxGap: 60_000 })
+      ? hrPanel(root, plot, { points: series.filter(([t]) => t >= t0 - 60_000 && t <= t1 + 60_000), X, top, height: hrH, left: m.l, right: m.r, W, maxGap: 60_000 })
       : () => null;
 
     const after = (r) => r.my - r.opp + (r.won === true ? 1 : r.won === false ? -1 : 0);
@@ -744,25 +764,23 @@ function timelineChart(sv, match) {
       let d = `M${X(ga).toFixed(1)},${yS(0)}`;
       for (const i of idx) d += `H${X(rallyT[i][1]).toFixed(1)}V${yS(after(rallies[i])).toFixed(1)}`;
       const area = `${d}H${X(Math.max(gb, rallyT[idx[idx.length - 1]][1])).toFixed(1)}V${yS(0)}Z`;
-      root.append(s("path", { d: area, "clip-path": `url(#${id}a)`, style: "fill:var(--c-win-fill);fill-opacity:0.3" }));
-      root.append(s("path", { d: area, "clip-path": `url(#${id}b)`, style: "fill:var(--c-loss-fill);fill-opacity:0.3" }));
-      root.append(s("path", { d, fill: "none", style: "stroke:var(--md-on-surface-variant);stroke-width:2;stroke-linejoin:round" }));
+      plot.append(s("path", { d: area, "clip-path": `url(#${id}a)`, style: "fill:var(--c-win-fill);fill-opacity:0.3" }));
+      plot.append(s("path", { d: area, "clip-path": `url(#${id}b)`, style: "fill:var(--c-loss-fill);fill-opacity:0.3" }));
+      plot.append(s("path", { d, fill: "none", style: "stroke:var(--md-on-surface-variant);stroke-width:2;stroke-linejoin:round" }));
     });
     rallies.forEach((r, i) => {
       if (r.pressure < 50) return;
       const cx = X((rallyT[i][0] + rallyT[i][1]) / 2);
-      root.append(s("circle", { cx, cy: yS(r.my - r.opp), r: 4, style: "fill:var(--md-on-surface);stroke:var(--card-bg);stroke-width:2" }));
+      plot.append(s("circle", { cx, cy: yS(r.my - r.opp), r: 4, style: "fill:var(--md-on-surface);stroke:var(--card-bg);stroke-width:2" }));
     });
 
     if (hasHr) {
-      const spanMin = (al.window[1] - al.window[0]) / 60_000;
-      const every = spanMin > 40 ? 10 : spanMin > 14 ? 5 : 2;
-      for (let mnt = 0; al.window[0] + mnt * 60_000 <= t1; mnt += every) {
+      for (const mnt of minuteTicks((t0 - al.window[0]) / 60_000, (t1 - al.window[0]) / 60_000)) {
         root.append(s("text", { x: X(al.window[0] + mnt * 60_000), y: bottom + 18, class: "tick", "text-anchor": "middle", text: `${mnt}′` }));
       }
     } else {
-      const every = rallies.length > 60 ? 20 : 10;
-      for (let i = 0; i <= rallies.length; i += every) root.append(s("text", { x: X(i), y: bottom + 18, class: "tick", "text-anchor": "middle", text: String(i) }));
+      const every = t1 - t0 > 60 ? 20 : t1 - t0 > 20 ? 10 : 5;
+      for (let i = Math.ceil(t0 / every) * every; i <= t1; i += every) root.append(s("text", { x: X(i), y: bottom + 18, class: "tick", "text-anchor": "middle", text: String(i) }));
       root.append(s("text", { x: m.l - 6, y: bottom + 18, class: "tick", "text-anchor": "end", text: "rally" }));
     }
 

@@ -50,7 +50,7 @@ test("a logged match is checked before it's saved", () => {
 test("golf adds up hole by hole and defaults the par", () => {
   const base = { sport: "golf", startedAt: T, endedAt: T + 240 * MIN };
   const total = parseEntry({ ...base, golf: { holes: 18, strokes: 88 } }, NOW);
-  assert.deepEqual(total.golf, { course: null, holes: 18, strokes: 88, par: 72, perHole: null });
+  assert.deepEqual(total.golf, { course: null, holes: 18, strokes: 88, par: 72, perHole: null, holeEnds: null });
   const holes = parseEntry({ ...base, golf: { holes: 9, perHole: [4, 5, 3, 6, 4, 4, 5, 3, 5] } }, NOW);
   assert.equal(holes.golf!.strokes, 39);
   assert.equal(holes.golf!.par, 36);

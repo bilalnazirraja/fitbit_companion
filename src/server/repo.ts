@@ -8,20 +8,54 @@ import type { LeagueState } from "../sources/club-squash-league.ts";
 import type { StoredToken } from "../sources/google-health/oauth.ts";
 import type { Kv } from "./kv.ts";
 
-const KEY = {
-  token: "pj:token",
-  scores: "pj:scores",
-  wearable: "pj:wearable",
-  dataset: "pj:dataset",
-  me: "pj:me",
-  sync: "pj:sync",
-  hr: (day: string) => `pj:hr:${day}`,
-  journal: "pj:journal",
-  notes: "pj:notes",
-  settings: "pj:settings",
-  aiUsage: "pj:ai:usage",
-  aiInsights: "pj:ai:insights",
-};
+/** The owner's journal (the public demo) keeps the original keys; every other account gets its own prefix. */
+export const OWNER_PREFIX = "pj:";
+export const userPrefix = (sub: string) => `pj:u:${sub}:`;
+const USERS_KEY = "pj:users";
+
+function keys(p: string) {
+  return {
+    token: `${p}token`,
+    scores: `${p}scores`,
+    wearable: `${p}wearable`,
+    dataset: `${p}dataset`,
+    me: `${p}me`,
+    sync: `${p}sync`,
+    hr: (day: string) => `${p}hr:${day}`,
+    journal: `${p}journal`,
+    notes: `${p}notes`,
+    settings: `${p}settings`,
+    aiUsage: `${p}ai:usage`,
+    aiInsights: `${p}ai:insights`,
+  };
+}
+
+/** Someone who signed in with Google. */
+export interface Account {
+  sub: string;
+  email: string;
+  name: string | null;
+  createdAt: number;
+}
+
+/** Everyone who has signed in, by Google account id. */
+export function accounts(kv: Kv) {
+  const all = async (): Promise<Record<string, Account>> => {
+    const v = await kv.get(USERS_KEY);
+    return v ? (JSON.parse(v) as Record<string, Account>) : {};
+  };
+  return {
+    all,
+    /** Records a sign-in; returns true the first time this account is seen. */
+    async remember(a: Omit<Account, "createdAt">, now: number): Promise<boolean> {
+      const list = await all();
+      const isNew = !list[a.sub];
+      list[a.sub] = { ...a, createdAt: list[a.sub]?.createdAt ?? now };
+      await kv.set({ [USERS_KEY]: JSON.stringify(list) });
+      return isNew;
+    },
+  };
+}
 
 export interface Settings {
   /** Your name as the app shows it. */
@@ -29,11 +63,9 @@ export interface Settings {
   /** Overrides the highest heart rate seen in your matches. */
   hrMax: number | null;
   aiModel: string;
-  /** AI requests stop for the month once this much has been spent (US dollars). */
-  aiBudgetUsd: number;
 }
 
-export const DEFAULT_SETTINGS: Settings = { name: null, hrMax: null, aiModel: DEFAULT_MODEL, aiBudgetUsd: 2 };
+export const DEFAULT_SETTINGS: Settings = { name: null, hrMax: null, aiModel: DEFAULT_MODEL };
 
 /** Applies the fields present in `body` to `current`; throws InputError on bad values. */
 export function parseSettings(body: unknown, current: Settings, models: string[]): Settings {
@@ -53,11 +85,6 @@ export function parseSettings(body: unknown, current: Settings, models: string[]
   if ("aiModel" in b) {
     if (typeof b.aiModel !== "string" || !models.includes(b.aiModel)) throw new InputError("Pick one of the listed AI models.");
     next.aiModel = b.aiModel;
-  }
-  if ("aiBudgetUsd" in b) {
-    const v = Number(b.aiBudgetUsd);
-    if (!Number.isFinite(v) || v < 0 || v > 500) throw new InputError("The monthly AI budget should be between $0 and $500.");
-    next.aiBudgetUsd = Math.round(v * 100) / 100;
   }
   return next;
 }
@@ -90,7 +117,8 @@ export interface SyncStatus {
 
 type WearableMeta = Omit<WearableData, "heartRate"> & { hrDays: string[] };
 
-export function repo(kv: Kv) {
+export function repo(kv: Kv, prefix = OWNER_PREFIX) {
+  const KEY = keys(prefix);
   const read = async <T>(key: string): Promise<T | null> => {
     const v = await kv.get(key);
     return v === null ? null : (JSON.parse(v) as T);

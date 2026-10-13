@@ -365,8 +365,8 @@ function navLinks(active) {
 }
 function avatarButton() {
   if (!HOSTED) return null;
-  if (!EDIT) return h("a", { class: "btn text", href: "/login" }, icon("key"), "Sign in");
-  const initial = (S.name || "Y").trim().charAt(0).toUpperCase();
+  if (!EDIT) return S.account ? h("a", { class: "btn text", href: "/" }, "My journal") : h("a", { class: "btn text", href: "/login" }, icon("key"), "Sign in");
+  const initial = (S.name || (S.account && (S.account.name || S.account.email)) || "Y").trim().charAt(0).toUpperCase();
   return h("a", { class: "icon-btn", href: href("settings"), "aria-label": "Settings", title: "Settings" }, h("span", { class: "avatar", text: initial }));
 }
 function topBar(view) {

@@ -1,42 +1,58 @@
 // The hosted Performance Journal as one Web-standard request handler (Request → Response).
 // The Vercel function and `npm run serve` both run this.
 //
-//   GET  /login, POST /login, GET /logout       password sign-in (needed for anything but looking)
-//   GET  /                                      the app, with your data embedded
-//   GET  /api/data                              the same data as JSON
+// Everyone signs in with Google and gets a private journal. The owner's journal (OWNER_EMAIL) is
+// also shown, read-only, to anyone who isn't signed in: the public demo.
+//
+//   GET  /login, GET /auth/google, GET /logout  sign in with Google, sign out
+//   GET  /                                      your journal (signed in), else the public demo
+//   GET  /api/data                              the same data as JSON (?demo=1 for the demo)
 //   POST /api/matches                           log a match, or edit one (the body carries its id)
 //   DELETE /api/matches/:id                     delete a match you logged
 //   PUT  /api/notes/:id                         how a match felt: comment and effort (1-10)
 //   GET  /api/workouts?from=&to=                your watch workouts in a time range, to fill in times
 //   POST /api/ai                                an AI read on one match or on recent form (OpenAI)
-//   PUT  /api/settings                          name, max heart rate, AI model and monthly AI budget
-//   POST /me                                    which player you are in the imported squash league
+//   PUT  /api/settings                          name, max heart rate, AI model
+//   POST /me                                    which player you are in the imported squash league (owner)
 //   GET  /connect → Google → /oauth/callback    connect Google Health (Fitbit data)
 //   POST /sync                                  pull watch data for your matches, rebuild the analysis
-//   GET  /cron/sync                             nightly sync (Vercel Cron, needs CRON_SECRET)
+//   GET  /cron/sync                             nightly sync of every journal (Vercel Cron, needs CRON_SECRET)
 //   GET  /manifest.webmanifest, /icon.svg       lets a phone add the app to its home screen
 import { createHash, randomBytes } from "node:crypto";
 import { buildDataset, DATASET_VERSION, type Dataset } from "../analysis/dataset.ts";
-import { AiError, ask, costUsd, MODELS, modelInfo, type TokenCounts } from "../ai/openai.ts";
+import { AiError, ask, costUsd, DEFAULT_MODEL, modelInfo, type TokenCounts } from "../ai/openai.ts";
 import { INSTRUCTIONS, matchPrompt, overviewPrompt } from "../ai/prompts.ts";
 import { renderApp, type AppState, type UsageSummary } from "../dashboard/render.ts";
 import { entryToSession, InputError, parseEntry, parseNote, SPORTS, type Sport } from "../journal/entries.ts";
 import type { Session, WearableData } from "../model.ts";
 import { fetchLeagueState, toSessions, type LeagueState } from "../sources/club-squash-league.ts";
 import { createClient } from "../sources/google-health/client.ts";
-import { buildAuthUrl, exchangeCode, pkcePair, ReconnectError, refresh, type OAuthClient } from "../sources/google-health/oauth.ts";
+import {
+  buildAuthUrl,
+  buildSignInUrl,
+  exchangeCode,
+  pkcePair,
+  ReconnectError,
+  refresh,
+  signInIdentity,
+  type GoogleIdentity,
+  type OAuthClient,
+} from "../sources/google-health/oauth.ts";
 import { googleHealthProvider } from "../sources/google-health/provider.ts";
 import { syncWearable } from "../sync/wearable-sync.ts";
 import type { Kv } from "./kv.ts";
 import { loginPage, messagePage, setupPage } from "./pages.ts";
-import { parseSettings, repo, type AiUsage, type Repo, type SavedInsight, type Settings, type SyncStatus } from "./repo.ts";
-import { parseCookies, passwordMatches, sameText, setCookie, signer, type Signer } from "./session.ts";
+import { accounts, OWNER_PREFIX, parseSettings, repo, userPrefix, type AiUsage, type Repo, type SavedInsight, type Settings, type SyncStatus } from "./repo.ts";
+import { parseCookies, sameText, setCookie, signer, type Signer } from "./session.ts";
 
 export interface AppEnv {
-  APP_PASSWORD?: string;
   SESSION_SECRET?: string;
+  /** Older deployments signed cookies with this; still accepted when SESSION_SECRET isn't set. */
+  APP_PASSWORD?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  /** Your Google account: your journal is the public demo and keeps the squash league history. */
+  OWNER_EMAIL?: string;
   /** e.g. https://my-journal.vercel.app — keeps Google's redirect address stable across deployments. */
   PUBLIC_URL?: string;
   SCORES_URL?: string;
@@ -46,8 +62,8 @@ export interface AppEnv {
   CRON_SECRET?: string;
   /** Turns on AI insights. */
   OPENAI_API_KEY?: string;
-  /** Offer a model besides the GPT-5.6 ones (priced like the dearest of them, to be safe). */
-  OPENAI_MODEL?: string;
+  /** Most each account can spend on AI a month, in US dollars (default 2). */
+  AI_MONTHLY_CAP_USD?: string;
 }
 
 export interface AppDeps {
@@ -59,6 +75,15 @@ export interface AppDeps {
   log?: (msg: string) => void;
   /** After this long, a sync stops starting downloads and reports what's left (ms). */
   syncBudgetMs?: number;
+}
+
+/** One journal and who it belongs to. */
+interface Journal {
+  r: Repo;
+  /** The owner's journal: the public demo, with the squash league history. */
+  owner: boolean;
+  /** Who's signed in, when it's their own journal. */
+  account: GoogleIdentity | null;
 }
 
 const SESSION_COOKIE = "pj_session";
@@ -76,7 +101,10 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   const log = deps.log ?? (() => {});
   const budgetMs = deps.syncBudgetMs ?? 45_000;
   const scoresUrl = env.SCORES_URL || DEFAULT_SCORES_URL;
-  const modelIds = [...MODELS.map((m) => m.id), ...(env.OPENAI_MODEL ? [env.OPENAI_MODEL] : [])];
+  // Every account, the owner's included, uses the cheapest model.
+  const modelIds = [DEFAULT_MODEL];
+  const aiCap = num(env.AI_MONTHLY_CAP_USD) ?? 2;
+  const ownerEmail = env.OWNER_EMAIL?.trim().toLowerCase() || null;
 
   const google: OAuthClient | null =
     env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
@@ -101,29 +129,44 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     if (path === "/manifest.webmanifest") return asset(JSON.stringify(MANIFEST), "application/manifest+json");
     if (path === "/icon.svg") return asset(ICON_SVG, "image/svg+xml");
 
+    const secret = env.SESSION_SECRET || env.APP_PASSWORD;
     const missing = [
-      !env.APP_PASSWORD && "APP_PASSWORD: the password that protects your data",
+      !secret && "SESSION_SECRET: any long random string (it signs the sign-in cookies)",
+      !google && "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET from your Google Cloud OAuth client (used to sign in)",
       !deps.kv && "A Redis store: Storage → Create Database → Upstash for Redis, connected to this project",
     ].filter((m): m is string => Boolean(m));
     if (missing.length > 0) return html(503, setupPage(missing));
 
-    const r = repo(deps.kv!);
-    const sign = signer(env.SESSION_SECRET || env.APP_PASSWORD!, now);
+    const kv = deps.kv!;
+    const sign = signer(secret!, now);
     const secure = url.protocol === "https:";
     const cookies = parseCookies(req.headers.get("cookie"));
     const isApi = path.startsWith("/api/");
 
-    if (path === "/cron/sync") return cron(req, r);
-    if (path === "/login") return req.method === "POST" ? login(req, sign, secure) : html(200, loginPage());
-    if (path === "/logout") return redirect("/login", [setCookie(SESSION_COOKIE, "", { maxAgeSec: 0, secure })]);
+    if (path === "/cron/sync") return cron(req, kv);
+    if (path === "/login") return html(200, loginPage(url.searchParams.get("error") ?? undefined, Boolean(ownerEmail)));
+    if (path === "/auth/google") return startSignIn(url, sign, secure);
+    if (path === "/logout") return redirect("/", [setCookie(SESSION_COOKIE, "", { maxAgeSec: 0, secure })]);
+    if (path === "/oauth/callback") return callback(url, kv, sign, cookies, secure);
 
-    // Anyone can look; only you (signed in) can change anything or spend on AI.
-    const signedIn = Boolean(sign.open(cookies[SESSION_COOKIE]));
-    const publicRead = req.method === "GET" && (path === "/" || path === "/api/data");
-    if (!signedIn && !publicRead) {
-      return req.method === "GET" && !isApi
-        ? redirect("/login")
-        : json(401, { ok: false, message: "Signed out. Reload the page and sign in again." });
+    const session = sign.open<{ sub?: string; email?: string; name?: string | null }>(cookies[SESSION_COOKIE]);
+    const viewer: GoogleIdentity | null = session?.sub && session.email ? { sub: session.sub, email: session.email, name: session.name ?? null } : null;
+    const own = viewer ? journalOf(kv, viewer) : null;
+    const demo: Journal | null = ownerEmail ? { r: repo(kv, OWNER_PREFIX), owner: true, account: null } : null;
+
+    // Looking: your own journal when signed in, otherwise (or with ?demo) the owner's public one.
+    const wantsDemo = url.searchParams.has("demo");
+    if (req.method === "GET" && (path === "/" || path === "/api/data")) {
+      const showOwn = own && !(wantsDemo && demo);
+      const j = showOwn ? own : demo;
+      if (!j) return path === "/" ? redirect("/login") : json(401, { ok: false, message: "Sign in to see your journal." });
+      const st = await state(j, path === "/" ? url.searchParams.get("flash") : null, Boolean(showOwn), viewer);
+      return path === "/" ? html(200, renderApp(st)) : json(200, st);
+    }
+
+    // Everything else is yours and needs you signed in.
+    if (!own) {
+      return req.method === "GET" && !isApi ? redirect("/login") : json(401, { ok: false, message: "Signed out. Reload the page and sign in again." });
     }
     // Session cookies are SameSite=Lax already; this also rejects any cross-site requests that change things.
     const origin = req.headers.get("origin");
@@ -134,83 +177,98 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     if (isApi) {
       const [, , kind, id] = path.split("/");
       try {
-        return await api(req, url, r, kind, id === undefined ? undefined : decodeURIComponent(id), signedIn);
+        return await api(req, url, own, kind, id === undefined ? undefined : decodeURIComponent(id));
       } catch (err) {
         if (err instanceof ReconnectError || err instanceof AiError) return json(200, { ok: false, message: err.message });
         throw err;
       }
     }
     switch (`${req.method} ${path}`) {
-      case "GET /":
-        return html(200, renderApp(await state(r, url.searchParams.get("flash"), signedIn)));
       case "GET /connect":
         return connect(url, sign, secure);
-      case "GET /oauth/callback":
-        return callback(url, r, sign, cookies[OAUTH_COOKIE], secure);
       case "POST /sync":
-        return json(200, await sync(r));
+        return json(200, await sync(own));
       case "POST /me":
-        return saveMe(req, r);
+        return saveMe(req, own);
       default:
         return html(404, messagePage("Not found", "There's nothing at this address."));
     }
   }
 
-  async function api(req: Request, url: URL, r: Repo, kind: string, id: string | undefined, signedIn: boolean): Promise<Response> {
+  function journalOf(kv: Kv, who: GoogleIdentity): Journal {
+    const owner = ownerEmail !== null && who.email === ownerEmail;
+    return { r: repo(kv, owner ? OWNER_PREFIX : userPrefix(who.sub)), owner, account: who };
+  }
+
+  async function api(req: Request, url: URL, j: Journal, kind: string, id: string | undefined): Promise<Response> {
     switch (`${req.method} ${kind}${id === undefined ? "" : "/:id"}`) {
-      case "GET data":
-        return json(200, await state(r, null, signedIn));
       case "GET status":
-        return json(200, { connected: Boolean(await r.token()), me: await currentMe(r), lastSync: await r.syncStatus() });
+        return json(200, { connected: Boolean(await j.r.token()), lastSync: await j.r.syncStatus() });
       case "POST matches":
-        return saveMatch(req, r);
+        return saveMatch(req, j);
       case "DELETE matches/:id":
-        return deleteMatch(r, id!);
+        return deleteMatch(j, id!);
       case "PUT notes/:id":
-        return saveNote(req, r, id!);
+        return saveNote(req, j, id!);
       case "GET workouts":
-        return workouts(url, r);
+        return workouts(url, j);
       case "POST ai":
-        return insight(req, r);
+        return insight(req, j);
       case "PUT settings":
-        return saveSettings(req, r);
+        return saveSettings(req, j);
       default:
         return json(404, { ok: false, message: "Not found." });
     }
-  }
-
-  async function login(req: Request, sign: Signer, secure: boolean): Promise<Response> {
-    const form = await req.formData();
-    if (!passwordMatches(String(form.get("password") ?? ""), env.APP_PASSWORD!)) {
-      await new Promise((resolve) => setTimeout(resolve, 600)); // slow down guessing
-      return html(401, loginPage("That password didn't match."));
-    }
-    const ttl = SESSION_DAYS * 86_400;
-    return redirect("/", [setCookie(SESSION_COOKIE, sign.seal({ v: 1 }, ttl), { maxAgeSec: ttl, secure })]);
   }
 
   function redirectUri(url: URL): string {
     return `${env.PUBLIC_URL?.replace(/\/+$/, "") || url.origin}/oauth/callback`;
   }
 
-  function connect(url: URL, sign: Signer, secure: boolean): Response {
-    if (!google) return html(503, setupPage(["GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET from your Google Cloud OAuth client"]));
+  /** Both Google flows (signing in, connecting Health) come back to /oauth/callback; the cookie says which. */
+  function startOAuth(url: URL, sign: Signer, secure: boolean, purpose: "signin" | "health"): Response {
     const { verifier, challenge } = pkcePair();
     const state = randomBytes(16).toString("hex");
-    const target = buildAuthUrl(google.clientId, redirectUri(url), state, challenge);
-    return redirect(target, [setCookie(OAUTH_COOKIE, sign.seal({ state, verifier }, 600), { maxAgeSec: 600, secure })], 302);
+    const target = (purpose === "signin" ? buildSignInUrl : buildAuthUrl)(google!.clientId, redirectUri(url), state, challenge);
+    return redirect(target, [setCookie(OAUTH_COOKIE, sign.seal({ state, verifier, purpose }, 600), { maxAgeSec: 600, secure })], 302);
   }
 
-  async function callback(url: URL, r: Repo, sign: Signer, cookie: string | undefined, secure: boolean): Promise<Response> {
+  function startSignIn(url: URL, sign: Signer, secure: boolean): Response {
+    return startOAuth(url, sign, secure, "signin");
+  }
+
+  function connect(url: URL, sign: Signer, secure: boolean): Response {
+    return startOAuth(url, sign, secure, "health");
+  }
+
+  async function callback(url: URL, kv: Kv, sign: Signer, cookies: Record<string, string>, secure: boolean): Promise<Response> {
     const clear = setCookie(OAUTH_COOKIE, "", { maxAgeSec: 0, secure });
+    const saved = sign.open<{ state: string; verifier: string; purpose?: string }>(cookies[OAUTH_COOKIE]);
     const error = url.searchParams.get("error");
-    if (error) return redirect(flashUrl(`Google sign-in didn't complete (${error}).`), [clear]);
-    const saved = sign.open<{ state: string; verifier: string }>(cookie);
-    if (!google || !saved || saved.state !== url.searchParams.get("state")) {
-      return html(400, messagePage("Sign-in expired", "That sign-in link has expired or didn't come from this app. Press Connect again."), [clear]);
+    if (error) {
+      return saved?.purpose === "signin"
+        ? redirect(`/login?error=${encodeURIComponent(`Google sign-in didn't complete (${error}).`)}`, [clear])
+        : redirect(flashUrl(`Google didn't connect (${error}).`), [clear]);
     }
-    const { token, missingScopes } = await exchangeCode(google, url.searchParams.get("code") ?? "", redirectUri(url), saved.verifier);
-    await r.saveToken(token);
+    if (!saved || saved.state !== url.searchParams.get("state")) {
+      return html(400, messagePage("Sign-in expired", "That sign-in link has expired or didn't come from this app. Try again."), [clear]);
+    }
+    const code = url.searchParams.get("code") ?? "";
+
+    if (saved.purpose === "signin") {
+      const who = await signInIdentity(google!, code, redirectUri(url), saved.verifier, now());
+      const isNew = await accounts(kv).remember({ sub: who.sub, email: who.email, name: who.name }, now());
+      const ttl = SESSION_DAYS * 86_400;
+      const session = setCookie(SESSION_COOKIE, sign.seal({ sub: who.sub, email: who.email, name: who.name }, ttl), { maxAgeSec: ttl, secure });
+      // A new journal starts by asking for the health data it runs on.
+      return redirect(isNew && who.email !== ownerEmail ? "/?welcome=1" : "/", [clear, session]);
+    }
+
+    const session = sign.open<{ sub?: string; email?: string; name?: string | null }>(cookies[SESSION_COOKIE]);
+    if (!session?.sub || !session.email) return redirect("/login", [clear]);
+    const j = journalOf(kv, { sub: session.sub, email: session.email, name: session.name ?? null });
+    const { token, missingScopes } = await exchangeCode(google!, code, redirectUri(url), saved.verifier);
+    await j.r.saveToken(token);
     const message =
       missingScopes.length > 0
         ? "Connected, but some permissions were left unticked, so some data will be missing. Reconnect and tick all three."
@@ -218,8 +276,8 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     return redirect(flashUrl(message), [clear]);
   }
 
-  async function currentMe(r: Repo): Promise<string | null> {
-    return env.ME || (await r.me());
+  async function currentMe(j: Journal): Promise<string | null> {
+    return j.owner ? env.ME || (await j.r.me()) : null;
   }
 
   async function accessToken(r: Repo, force = false): Promise<string> {
@@ -232,13 +290,14 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     return token.access_token;
   }
 
-  /** The squash league as imported, fetched from the scoring app only if it was never imported. */
-  async function league(r: Repo): Promise<LeagueState | null> {
-    const stored = await r.scores();
+  /** The owner's squash league history, fetched from the scoring app only if it was never imported. */
+  async function league(j: Journal): Promise<LeagueState | null> {
+    if (!j.owner) return null;
+    const stored = await j.r.scores();
     if (stored) return stored;
     try {
       const state = await fetchLeagueState(scoresUrl, doFetch);
-      await r.saveScores(state);
+      await j.r.saveScores(state);
       return state;
     } catch (err) {
       log(`League import skipped: ${(err as Error).message}`);
@@ -247,8 +306,8 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   }
 
   /** Your matches: the league ones you played (nobody else's) plus the ones you logged. */
-  async function mySessions(r: Repo, wearable: WearableData | null): Promise<{ sessions: Session[]; me: string | null }> {
-    const [state, journal, settings, leagueMe] = await Promise.all([league(r), r.journal(), r.settings(), currentMe(r)]);
+  async function mySessions(j: Journal, wearable: WearableData | null): Promise<{ sessions: Session[]; me: string | null }> {
+    const [state, journal, settings, leagueMe] = await Promise.all([league(j), j.r.journal(), j.r.settings(), currentMe(j)]);
     const player = leagueMe ? state?.players.find((p) => p.name.toLowerCase() === leagueMe.toLowerCase()) : undefined;
     const me = { id: player?.id ?? "me", name: player?.name ?? settings.name ?? "Me" };
     const fromLeague = player && state ? toSessions(state).filter((s) => s.participants.some((p) => p.id === player.id)) : [];
@@ -267,29 +326,30 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     }
   }
 
-  async function rebuild(r: Repo, wearable?: WearableData | null): Promise<Dataset> {
-    const w = wearable === undefined ? await r.wearable() : wearable;
-    const { sessions, me } = await mySessions(r, w);
-    const data = analyse(sessions, w, me, await r.settings());
-    await r.saveDataset(data);
+  async function rebuild(j: Journal, wearable?: WearableData | null): Promise<Dataset> {
+    const w = wearable === undefined ? await j.r.wearable() : wearable;
+    const { sessions, me } = await mySessions(j, w);
+    const data = analyse(sessions, w, me, await j.r.settings());
+    await j.r.saveDataset(data);
     return data;
   }
 
-  async function dataset(r: Repo): Promise<Dataset> {
-    const stored = await r.dataset();
-    return stored && stored.version === DATASET_VERSION ? stored : rebuild(r);
+  async function dataset(j: Journal): Promise<Dataset> {
+    const stored = await j.r.dataset();
+    return stored && stored.version === DATASET_VERSION ? stored : rebuild(j);
   }
 
-  async function state(r: Repo, flash: string | null, canEdit = true): Promise<AppState> {
-    const data = await dataset(r);
+  async function state(j: Journal, flash: string | null, canEdit = true, viewer: GoogleIdentity | null = j.account): Promise<AppState> {
+    const { r } = j;
+    const data = await dataset(j);
     const [token, lastSync, settings, notes, journal, scores, leagueMe, usage, insights] = await Promise.all([
       r.token(),
       r.syncStatus(),
       r.settings(),
       r.notes(),
       r.journal(),
-      r.scores(),
-      currentMe(r),
+      j.owner ? r.scores() : null,
+      currentMe(j),
       r.aiUsage(),
       r.aiInsights(),
     ]);
@@ -297,7 +357,9 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       data,
       hosted: true,
       canEdit,
-      name: settings.name ?? leagueMe ?? null,
+      account: viewer ? { email: viewer.email, name: viewer.name } : null,
+      demo: !canEdit && ownerEmail !== null,
+      name: settings.name ?? leagueMe ?? (canEdit ? (j.account?.name?.split(" ")[0] ?? null) : null),
       notes,
       entries: Object.fromEntries(journal.map((e) => [e.id, e])),
       league: scores ? { players: scores.players.map((p) => p.name).sort(), me: leagueMe, locked: Boolean(env.ME) } : null,
@@ -313,30 +375,29 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     };
   }
 
-  async function sync(r: Repo): Promise<SyncStatus> {
-    const started = now();
+  async function sync(j: Journal, deadline = now() + budgetMs): Promise<SyncStatus> {
     try {
-      let wearable = await r.wearable();
-      const { sessions } = await mySessions(r, wearable);
+      let wearable = await j.r.wearable();
+      const { sessions } = await mySessions(j, wearable);
       let pending = 0;
       let note = "";
       if (sessions.length === 0) {
         note = " Log a match, then sync to pull its heart rate.";
-      } else if (google && (await r.token())) {
-        const client = createClient({ getAccessToken: (force) => accessToken(r, force), fetch: doFetch });
+      } else if (google && (await j.r.token())) {
+        const client = createClient({ getAccessToken: (force) => accessToken(j.r, force), fetch: doFetch });
         const result = await syncWearable(googleHealthProvider(client, log), sessions, wearable ?? undefined, {
           mine: () => true,
-          deadline: started + budgetMs,
+          deadline,
           log,
         });
         wearable = result.data;
         pending = result.pending;
-        await r.saveWearable(wearable, result.changedDays);
+        await j.r.saveWearable(wearable, result.changedDays);
       } else {
         note = " Connect Google Health to add your heart rate.";
       }
       // Logged matches snap to watch workouts found just now, so the sessions are rebuilt.
-      const q = (await rebuild(r, wearable)).quality;
+      const q = (await rebuild(j, wearable)).quality;
       const status: SyncStatus = {
         at: now(),
         ok: true,
@@ -344,98 +405,99 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         message:
           `${q.matches} matches, ${q.withHr} with heart rate.` + (pending > 0 ? ` ${pending} workout(s) still downloading.` : "") + note,
       };
-      await r.saveSyncStatus(status);
+      await j.r.saveSyncStatus(status);
       return status;
     } catch (err) {
       log(`Sync failed: ${(err as Error).stack ?? String(err)}`);
       const message = err instanceof ReconnectError ? err.message : `Sync failed: ${(err as Error).message.split("\n")[0]}`;
       const status: SyncStatus = { at: now(), ok: false, pending: 0, message };
-      await r.saveSyncStatus(status).catch(() => {});
+      await j.r.saveSyncStatus(status).catch(() => {});
       return status;
     }
   }
 
-  async function saveMatch(req: Request, r: Repo): Promise<Response> {
+  async function saveMatch(req: Request, j: Journal): Promise<Response> {
     const input = (await readJson(req)) as Record<string, unknown>;
-    const journal = await r.journal();
+    const journal = await j.r.journal();
     const id = typeof input.id === "string" && input.id ? input.id : null;
     const existing = id ? journal.find((e) => e.id === id) : undefined;
     if (id && !existing) throw new InputError("That match no longer exists. Reload the page.");
     const entry = parseEntry(input, now(), existing);
     const note = input.note === undefined ? null : parseNote(input.note, now());
-    await r.saveJournal(existing ? journal.map((e) => (e.id === entry.id ? entry : e)) : [...journal, entry]);
+    await j.r.saveJournal(existing ? journal.map((e) => (e.id === entry.id ? entry : e)) : [...journal, entry]);
     if (note) {
-      const notes = await r.notes();
+      const notes = await j.r.notes();
       if (note.text || note.rpe !== null) notes[entry.id] = note;
       else delete notes[entry.id];
-      await r.saveNotes(notes);
+      await j.r.saveNotes(notes);
     }
-    await rebuild(r);
-    return json(200, { ok: true, id: entry.id, state: await state(r, null) });
+    await rebuild(j);
+    return json(200, { ok: true, id: entry.id, state: await state(j, null) });
   }
 
-  async function deleteMatch(r: Repo, id: string): Promise<Response> {
-    const journal = await r.journal();
+  async function deleteMatch(j: Journal, id: string): Promise<Response> {
+    const journal = await j.r.journal();
     if (!journal.some((e) => e.id === id)) throw new InputError("Only matches you logged here can be deleted.");
-    await r.saveJournal(journal.filter((e) => e.id !== id));
-    const [notes, insights] = await Promise.all([r.notes(), r.aiInsights()]);
+    await j.r.saveJournal(journal.filter((e) => e.id !== id));
+    const [notes, insights] = await Promise.all([j.r.notes(), j.r.aiInsights()]);
     if (notes[id]) {
       delete notes[id];
-      await r.saveNotes(notes);
+      await j.r.saveNotes(notes);
     }
     if (insights[`match:${id}`]) {
       delete insights[`match:${id}`];
-      await r.saveAiInsights(insights);
+      await j.r.saveAiInsights(insights);
     }
-    await rebuild(r);
-    return json(200, { ok: true, state: await state(r, null) });
+    await rebuild(j);
+    return json(200, { ok: true, state: await state(j, null) });
   }
 
-  async function saveNote(req: Request, r: Repo, id: string): Promise<Response> {
+  async function saveNote(req: Request, j: Journal, id: string): Promise<Response> {
     const note = parseNote(await readJson(req), now());
-    const data = await dataset(r);
+    const data = await dataset(j);
     if (!data.matches.some((m) => m.id === id)) throw new InputError("That match isn't in your journal.");
-    const notes = await r.notes();
+    const notes = await j.r.notes();
     if (note.text || note.rpe !== null) notes[id] = note;
     else delete notes[id];
-    await r.saveNotes(notes);
+    await j.r.saveNotes(notes);
     return json(200, { ok: true, notes });
   }
 
-  async function saveSettings(req: Request, r: Repo): Promise<Response> {
-    const current = await r.settings();
+  async function saveSettings(req: Request, j: Journal): Promise<Response> {
+    const current = await j.r.settings();
     const next = parseSettings(await readJson(req), current, modelIds);
-    await r.saveSettings(next);
-    if (next.hrMax !== current.hrMax || next.name !== current.name) await rebuild(r);
-    return json(200, { ok: true, state: await state(r, null) });
+    await j.r.saveSettings(next);
+    if (next.hrMax !== current.hrMax || next.name !== current.name) await rebuild(j);
+    return json(200, { ok: true, state: await state(j, null) });
   }
 
-  async function saveMe(req: Request, r: Repo): Promise<Response> {
+  async function saveMe(req: Request, j: Journal): Promise<Response> {
     const asJson = (req.headers.get("content-type") ?? "").includes("application/json");
     const name = asJson
       ? String(((await readJson(req)) as { me?: unknown }).me ?? "")
       : String((await req.formData()).get("me") ?? "");
     const fail = (message: string) => (asJson ? json(400, { ok: false, message }) : redirect(flashUrl(message)));
+    if (!j.owner) return fail("Only the owner's journal has the squash league history.");
     if (env.ME) return fail(`ME is set to ${env.ME} in the environment variables; change it there.`);
-    const state0 = await league(r);
+    const state0 = await league(j);
     if (name && !state0?.players.some((p) => p.name === name)) return fail("That player isn't in the league.");
-    await r.saveMe(name);
-    await rebuild(r);
+    await j.r.saveMe(name);
+    await rebuild(j);
     const message = name ? `Saved: you're ${name}. Only your matches are shown.` : "Cleared.";
-    return asJson ? json(200, { ok: true, message, state: await state(r, null) }) : redirect(flashUrl(message));
+    return asJson ? json(200, { ok: true, message, state: await state(j, null) }) : redirect(flashUrl(message));
   }
 
   /** Watch workouts in [from, to), straight from Google Health, so the log form can use their times. */
-  async function workouts(url: URL, r: Repo): Promise<Response> {
+  async function workouts(url: URL, j: Journal): Promise<Response> {
     const from = Number(url.searchParams.get("from"));
     const to = Number(url.searchParams.get("to"));
     if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from || to - from > 3 * DAY) {
       throw new InputError("Ask for at most three days of workouts.");
     }
-    if (!google || !(await r.token())) return json(200, { ok: true, connected: false, workouts: [] });
-    const client = createClient({ getAccessToken: (force) => accessToken(r, force), fetch: doFetch });
+    if (!google || !(await j.r.token())) return json(200, { ok: true, connected: false, workouts: [] });
+    const client = createClient({ getAccessToken: (force) => accessToken(j.r, force), fetch: doFetch });
     const found = await googleHealthProvider(client, log).recordings({ from, to });
-    const journal = await r.journal();
+    const journal = await j.r.journal();
     return json(200, {
       ok: true,
       connected: true,
@@ -455,16 +517,16 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   function usageSummary(usage: Record<string, AiUsage>, settings: Settings): UsageSummary {
     const total = emptyUsage();
     for (const u of Object.values(usage)) addUsage(total, u, u.costUsd, u.requests);
-    return { model: settings.aiModel, budgetUsd: settings.aiBudgetUsd, month: usage[monthOf(now())] ?? emptyUsage(), total };
+    return { model: DEFAULT_MODEL, budgetUsd: aiCap, month: usage[monthOf(now())] ?? emptyUsage(), total };
   }
 
-  async function insight(req: Request, r: Repo): Promise<Response> {
+  async function insight(req: Request, j: Journal): Promise<Response> {
     if (!env.OPENAI_API_KEY) {
-      return json(200, { ok: false, message: "Add OPENAI_API_KEY in Vercel (Settings → Environment Variables), then redeploy." });
+      return json(200, { ok: false, message: "The AI coach isn't switched on for this site (OPENAI_API_KEY isn't set)." });
     }
-    const body = (await readJson(req)) as { scope?: unknown; id?: unknown; sport?: unknown; force?: unknown };
-    const [data, settings, notes, saved, usage] = await Promise.all([dataset(r), r.settings(), r.notes(), r.aiInsights(), r.aiUsage()]);
-    const name = settings.name ?? (await currentMe(r));
+    const body = (await readJson(req)) as { scope?: unknown; id?: unknown; sport?: unknown };
+    const [data, settings, notes, saved, usage] = await Promise.all([dataset(j), j.r.settings(), j.r.notes(), j.r.aiInsights(), j.r.aiUsage()]);
+    const name = settings.name ?? (await currentMe(j)) ?? j.account?.name ?? null;
 
     let key: string;
     let input: string;
@@ -488,18 +550,14 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       input = overviewPrompt(matches, { name, sport, summaries: data.summaries, notes });
     }
 
-    const model = settings.aiModel;
+    const model = DEFAULT_MODEL;
     const hash = createHash("sha256").update(`${model}\n${INSTRUCTIONS}\n${input}`).digest("hex").slice(0, 16);
     // Same data, same model: the saved answer is all a new request would give.
     if (saved[key]?.hash === hash) return json(200, { ok: true, insight: saved[key], cached: true, usage: usageSummary(usage, settings) });
 
     const month = monthOf(now());
-    const spent = usage[month]?.costUsd ?? 0;
-    if (spent >= settings.aiBudgetUsd) {
-      return json(200, {
-        ok: false,
-        message: `This month's AI budget ($${settings.aiBudgetUsd.toFixed(2)}) is used up. Raise it in Settings if you want more.`,
-      });
+    if ((usage[month]?.costUsd ?? 0) >= aiCap) {
+      return json(200, { ok: false, message: `You've used this month's AI allowance ($${aiCap.toFixed(2)}). It resets on the 1st.` });
     }
 
     const answer = await ask({ apiKey: env.OPENAI_API_KEY, model, instructions: INSTRUCTIONS, input, fetch: doFetch });
@@ -507,7 +565,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const bucket = usage[month] ?? emptyUsage();
     addUsage(bucket, answer.tokens, cost, 1);
     usage[month] = bucket;
-    await r.saveAiUsage(usage);
+    await j.r.saveAiUsage(usage);
     if (!answer.text) {
       return json(200, { ok: false, message: "The AI ran out of room before it answered. Try again.", usage: usageSummary(usage, settings) });
     }
@@ -515,16 +573,29 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const result: SavedInsight = { text: answer.text, at: now(), model, hash, costUsd: cost, complete: answer.complete };
     saved[key] = result;
     const keep = Object.entries(saved).sort((a, b) => b[1].at - a[1].at).slice(0, MAX_INSIGHTS);
-    await r.saveAiInsights(Object.fromEntries(keep));
+    await j.r.saveAiInsights(Object.fromEntries(keep));
     return json(200, { ok: true, insight: result, cached: false, usage: usageSummary(usage, settings) });
   }
 
-  async function cron(req: Request, r: Repo): Promise<Response> {
+  /** Every journal with Google Health connected, the owner's first, until the time runs out. */
+  async function cron(req: Request, kv: Kv): Promise<Response> {
     const auth = req.headers.get("authorization") ?? "";
     if (!env.CRON_SECRET || !sameText(auth, `Bearer ${env.CRON_SECRET}`)) {
       return json(401, { ok: false, message: "Nightly sync is off. Set CRON_SECRET to turn it on." });
     }
-    return json(200, await sync(r));
+    const deadline = now() + budgetMs;
+    const journals: Journal[] = [];
+    if (ownerEmail) journals.push({ r: repo(kv, OWNER_PREFIX), owner: true, account: null });
+    for (const a of Object.values(await accounts(kv).all())) {
+      if (a.email !== ownerEmail) journals.push({ r: repo(kv, userPrefix(a.sub)), owner: false, account: { sub: a.sub, email: a.email, name: a.name } });
+    }
+    const results: SyncStatus[] = [];
+    for (const j of journals) {
+      if (now() > deadline) break;
+      if (!(await j.r.token())) continue;
+      results.push(await sync(j, deadline));
+    }
+    return json(200, { ok: results.every((s) => s.ok), synced: results.length });
   }
 }
 
