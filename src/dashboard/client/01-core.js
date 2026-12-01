@@ -108,6 +108,16 @@ function relDay(t) {
 function sleepText(min) {
   return min == null ? "–" : `${Math.floor(min / 60)}h ${String(Math.round(min % 60)).padStart(2, "0")}m`;
 }
+/** "2.04" km, or "12.4" from 10 km. */
+function km(v) {
+  return v == null ? "–" : v >= 10 ? nf1.format(v) : nf2.format(v);
+}
+/** Seconds per km as "12:30". */
+function paceText(sec) {
+  if (sec == null) return "–";
+  const v = Math.round(sec);
+  return `${Math.floor(v / 60)}:${String(v % 60).padStart(2, "0")}`;
+}
 
 // ---------- matches ----------
 const allMatches = () => S.data.matches || [];
@@ -148,6 +158,30 @@ function opponentsList() {
   const count = new Map();
   for (const m of allMatches()) for (const o of [...m.opponents, ...(m.partner ? [m.partner] : [])]) count.set(o, (count.get(o) || 0) + 1);
   return [...count].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+}
+
+// ---------- everyday activity: steps, sitting, walks and runs ----------
+const KIND = {
+  walk: { label: "Walk", plural: "Walks", icon: "directions_walk" },
+  run: { label: "Run", plural: "Runs", icon: "directions_run" },
+};
+/** Steps, sitting, walks and runs (analysis/activity.ts), or null before the first sync. */
+const activity = () => S.data.activity || null;
+/** Walks and runs, newest first, without the ones recorded during a match (they're part of it). */
+const allWalks = () => (activity() ? activity().walks.filter((w) => !w.partOf) : []);
+const walkById = (id) => (activity() ? activity().walks.find((w) => w.id === id) : null);
+/** The ones that count towards stamina. */
+const workouts = (kind) => allWalks().filter((w) => w.tag === "workout" && (!kind || w.kind === kind));
+const dayByDate = (date) => (activity() ? activity().days.find((d) => d.date === date) : null);
+/** "Walk", "Walk · Mall", "Run". */
+function walkTitle(w) {
+  return w.tag === "everyday" && w.label ? `${KIND[w.kind].label} · ${w.label}` : KIND[w.kind].label;
+}
+function tagBadge(w) {
+  if (w.tag === "workout") return h("span", { class: "badge win", text: "Workout" });
+  if (w.tag === "everyday") return h("span", { class: "badge", text: w.label || "Everyday" });
+  if (w.tag === "review") return h("span", { class: "badge review", text: "To review" });
+  return h("span", { class: "badge", text: "Hidden" });
 }
 
 // ---------- per-viewer conveniences (never data that matters) ----------
@@ -335,6 +369,7 @@ async function syncNow({ quiet = false } = {}) {
 const NAV = [
   { page: "home", label: "Home", icon: "home" },
   { page: "matches", label: "Matches", icon: "scoreboard" },
+  { page: "activity", label: "Activity", icon: "directions_walk" },
   { page: "insights", label: "Insights", icon: "insights" },
   { page: "settings", label: "Settings", icon: "settings" },
 ];
@@ -397,13 +432,15 @@ function render() {
   const view = PAGES[name](r);
   const full = Boolean(view.full);
   const active = view.nav || name;
+  // A page can bring its own button ({ href, label, icon }); the usual one logs a match.
+  const own = view.fab && typeof view.fab === "object" ? view.fab : null;
   const fab =
     EDIT && !full && view.fab !== false
       ? h(
           "a",
-          { class: `fab floating${view.fab === "extended" ? " extended" : ""}`, href: href("log"), "aria-label": "Log a match" },
-          icon("add"),
-          view.fab === "extended" ? h("span", { text: "Log match" }) : null,
+          { class: `fab floating${view.fab === "extended" || own ? " extended" : ""}`, href: own ? own.href : href("log"), "aria-label": own ? own.label : "Log a match" },
+          icon(own ? own.icon : "add"),
+          own ? h("span", { text: own.label }) : view.fab === "extended" ? h("span", { text: "Log match" }) : null,
         )
       : null;
   root.replaceChildren(

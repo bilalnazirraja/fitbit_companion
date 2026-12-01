@@ -3,9 +3,11 @@
 import type { Dataset } from "../analysis/dataset.ts";
 import { DEFAULT_MODEL, type TokenCounts } from "../ai/openai.ts";
 import { InputError, type JournalEntry, type Note } from "../journal/entries.ts";
+import type { WalkEntry } from "../journal/walks.ts";
 import type { HrSample, WearableData } from "../model.ts";
 import type { LeagueState } from "../sources/club-squash-league.ts";
 import type { StoredToken } from "../sources/google-health/oauth.ts";
+import type { ActivityData } from "../sync/activity-sync.ts";
 import type { Kv } from "./kv.ts";
 
 /** The owner's journal (the public demo) keeps the original keys; every other account gets its own prefix. */
@@ -27,6 +29,9 @@ function keys(p: string) {
     settings: `${p}settings`,
     aiUsage: `${p}ai:usage`,
     aiInsights: `${p}ai:insights`,
+    activity: `${p}activity`,
+    steps: (date: string) => `${p}steps:${date}`,
+    walks: `${p}walks`,
   };
 }
 
@@ -63,9 +68,11 @@ export interface Settings {
   /** Overrides the highest heart rate seen in your matches. */
   hrMax: number | null;
   aiModel: string;
+  /** Your goal: no sit longer than this many minutes. */
+  sitGoalMin: number;
 }
 
-export const DEFAULT_SETTINGS: Settings = { name: null, hrMax: null, aiModel: DEFAULT_MODEL };
+export const DEFAULT_SETTINGS: Settings = { name: null, hrMax: null, aiModel: DEFAULT_MODEL, sitGoalMin: 60 };
 
 /** Applies the fields present in `body` to `current`; throws InputError on bad values. */
 export function parseSettings(body: unknown, current: Settings, models: string[]): Settings {
@@ -85,6 +92,11 @@ export function parseSettings(body: unknown, current: Settings, models: string[]
   if ("aiModel" in b) {
     if (typeof b.aiModel !== "string" || !models.includes(b.aiModel)) throw new InputError("Pick one of the listed AI models.");
     next.aiModel = b.aiModel;
+  }
+  if ("sitGoalMin" in b) {
+    const v = Number(b.sitGoalMin);
+    if (!Number.isInteger(v) || v < 15 || v > 240) throw new InputError("The sitting goal should be a whole number of minutes from 15 to 240.");
+    next.sitGoalMin = v;
   }
   return next;
 }
@@ -148,6 +160,23 @@ export function repo(kv: Kv, prefix = OWNER_PREFIX) {
     /** Keyed by what was asked about, e.g. "match:<id>" or "overview:squash". */
     aiInsights: async () => (await read<Record<string, SavedInsight>>(KEY.aiInsights)) ?? {},
     saveAiInsights: (i: Record<string, SavedInsight>) => write(KEY.aiInsights, i),
+    /** What you've told the journal about your walks and runs, by id. */
+    walkEntries: async () => (await read<Record<string, WalkEntry>>(KEY.walks)) ?? {},
+    saveWalkEntries: (e: Record<string, WalkEntry>) => write(KEY.walks, e),
+    activity: () => read<ActivityData>(KEY.activity),
+
+    /** Saves everyday activity, plus the steps per minute of the days fetched (one value per day). */
+    async saveActivity(a: ActivityData, stepMinutes: Record<string, [number, number][]> = {}): Promise<void> {
+      const entries: Record<string, string> = { [KEY.activity]: JSON.stringify(a) };
+      for (const [date, minutes] of Object.entries(stepMinutes)) entries[KEY.steps(date)] = JSON.stringify(minutes);
+      await kv.set(entries);
+    },
+
+    /** Steps per minute ([start of minute, steps]) for these local dates. */
+    async stepMinutes(dates: string[]): Promise<Record<string, [number, number][]>> {
+      const days = await kv.mget(dates.map(KEY.steps));
+      return Object.fromEntries(dates.flatMap((d, i) => (days[i] ? [[d, JSON.parse(days[i]!) as [number, number][]]] : [])));
+    },
 
     async wearable(): Promise<WearableData | null> {
       const meta = await read<WearableMeta>(KEY.wearable);

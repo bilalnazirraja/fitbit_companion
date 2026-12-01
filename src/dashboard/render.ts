@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import type { Dataset } from "../analysis/dataset.ts";
 import type { ModelInfo } from "../ai/openai.ts";
 import type { JournalEntry, Note } from "../journal/entries.ts";
+import type { WalkEntry } from "../journal/walks.ts";
 import type { AiUsage, SavedInsight, Settings, SyncStatus } from "../server/repo.ts";
 
 // Read relative to this module; the Vercel build copies them next to the bundled function.
@@ -23,11 +24,12 @@ export const dashboardCss = css;
 // Material Symbols, trimmed to the icons the app uses (the full font is several megabytes).
 // Names must stay in alphabetical order.
 export const ICONS = [
-  "add", "arrow_back", "arrow_forward", "auto_awesome", "bedtime", "bolt", "calendar_month", "chat_bubble", "check",
-  "close", "contrast", "dark_mode", "delete", "edit", "edit_note", "emoji_events", "expand_more", "favorite", "flag",
-  "group", "help", "home", "info", "insights", "key", "light_mode", "link", "logout", "monitor_heart", "padel",
-  "person", "refresh", "remove", "schedule", "scoreboard", "settings", "speed", "sports_golf", "sports_tennis",
-  "sync", "sync_problem", "timer", "trending_down", "trending_flat", "trending_up", "watch",
+  "add", "arrow_back", "arrow_forward", "auto_awesome", "bedtime", "bolt", "calendar_month", "chair", "chat_bubble",
+  "check", "close", "contrast", "dark_mode", "delete", "directions_run", "directions_walk", "edit", "edit_note",
+  "emoji_events", "expand_more", "favorite", "flag", "group", "help", "home", "info", "insights", "key", "landscape",
+  "light_mode", "link", "logout", "monitor_heart", "padel", "person", "refresh", "remove", "route", "schedule",
+  "scoreboard", "settings", "speed", "sports_golf", "sports_tennis", "steps", "storefront", "sync", "sync_problem",
+  "timer", "trending_down", "trending_flat", "trending_up", "undo", "visibility", "visibility_off", "watch",
 ];
 const ICON_FONT_URL =
   "https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..500,0..1,0" +
@@ -58,6 +60,8 @@ export interface AppState {
   notes: Record<string, Note>;
   /** Matches you logged in the app, by id, for editing. */
   entries: Record<string, JournalEntry>;
+  /** What you've told the journal about your walks and runs (and the ones you added), by id. */
+  walkEntries: Record<string, WalkEntry>;
   /** The squash league imported once: who you are in it. */
   league: { players: string[]; me: string | null; locked: boolean } | null;
   google: { configured: boolean; connected: boolean; lastSync: SyncStatus | null } | null;
@@ -114,6 +118,7 @@ export function staticState(data: Dataset): AppState {
     name: data.me?.name ?? null,
     notes: {},
     entries: {},
+    walkEntries: {},
     league: null,
     google: null,
     ai: null,

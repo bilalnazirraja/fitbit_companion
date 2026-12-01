@@ -3,6 +3,7 @@ import type { DailyContext, Session, Side, WearableData } from "../model.ts";
 import { rallyContexts, shuffleGame, type RallyContext } from "../sports/squash.ts";
 import { alignSession, type Alignment, type BreakRecovery } from "../sync/align.ts";
 import { percentile, slice } from "../sync/hr.ts";
+import type { ActivityView } from "./activity.ts";
 import { matchView, observedHrMax, summarize, type MatchView, type Summaries } from "./matches.ts";
 import { mean, mulberry32, sd, slope, wilson } from "./stats.ts";
 
@@ -127,7 +128,7 @@ export interface PlayerInsights {
 }
 
 /** Bumped when the shape changes, so stored analysis from an older version gets rebuilt. */
-export const DATASET_VERSION = 3;
+export const DATASET_VERSION = 4;
 
 export interface Dataset {
   version: number;
@@ -145,6 +146,8 @@ export interface Dataset {
   matches: MatchView[];
   summaries: Summaries;
   quality: { matches: number; completeLogs: number; live: number; suspect: number; untimed: number; withHr: number };
+  /** Steps, sitting, walks and runs (the hosted app adds these; see analysis/activity.ts). */
+  activity?: ActivityView | null;
 }
 
 interface Row extends RallyContext {

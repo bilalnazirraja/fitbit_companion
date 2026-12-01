@@ -14,8 +14,17 @@ const SCORES = readFileSync(resolve(import.meta.dirname, "..", "scores.txt"), "u
 const BASE = "https://journal.test";
 const iso = (t: number) => new Date(t).toISOString();
 
+/** Everyday activity the fake Google Health API serves (a tracker on UTC+5). */
+interface FakeActivity {
+  steps: { t: number; count: number }[];
+  sitting: { start: number; end: number }[];
+  sleep: { start: number; end: number }[];
+  walks: { id: string; type: string; start: number; end: number; distanceM: number; steps: number; hasGps?: boolean }[];
+}
+const TRACKER_OFFSET = 5 * 3_600_000;
+
 /** Scores app, Google's token endpoint, the Google Health API and OpenAI, answering from simulated data. */
-function fakeInternet(wearable: WearableData) {
+function fakeInternet(wearable: WearableData, activity?: FakeActivity) {
   const calls: string[] = [];
   const openai: Record<string, any>[] = [];
   const doFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -48,14 +57,50 @@ function fakeInternet(wearable: WearableData) {
     if (url.hostname === "health.googleapis.com") {
       const type = url.pathname.split("/dataTypes/")[1].split("/")[0];
       const [from, to] = [...(url.searchParams.get("filter") ?? "").matchAll(/"([^"]+)"/g)].map((m) => Date.parse(m[1]));
+      // Civil (local) dates in the filter: compare in the tracker's local time.
+      const local = (t: number) => t + TRACKER_OFFSET;
+      const interval = (start: number, end: number) => ({ startTime: iso(start), endTime: iso(end), startUtcOffset: "18000s", endUtcOffset: "18000s" });
       if (type === "exercise") {
         return Response.json({
-          dataPoints: wearable.recordings
-            .filter((r) => r.start >= from && r.start < to)
-            .map((r) => ({
-              name: `users/me/dataTypes/exercise/dataPoints/${r.id}`,
-              exercise: { interval: { startTime: iso(r.start), endTime: iso(r.end), startUtcOffset: "18000s" }, exerciseType: "SQUASH" },
-            })),
+          dataPoints: [
+            ...wearable.recordings
+              .filter((r) => r.start >= from && r.start < to)
+              .map((r) => ({
+                name: `users/me/dataTypes/exercise/dataPoints/${r.id}`,
+                exercise: { interval: { startTime: iso(r.start), endTime: iso(r.end), startUtcOffset: "18000s" }, exerciseType: "SQUASH" },
+              })),
+            ...(activity?.walks ?? [])
+              .filter((w) => local(w.start) >= from && local(w.start) < to)
+              .map((w) => ({
+                name: `users/me/dataTypes/exercise/dataPoints/${w.id}`,
+                dataSource: { recordingMethod: w.hasGps ? "ACTIVELY_MEASURED" : "PASSIVELY_MEASURED" },
+                exercise: {
+                  interval: interval(w.start, w.end),
+                  exerciseType: w.type,
+                  displayName: w.type === "RUNNING" ? "Run" : "Walk",
+                  metricsSummary: { distanceMillimeters: String(w.distanceM * 1000), steps: String(w.steps) },
+                  exerciseMetadata: { hasGps: Boolean(w.hasGps) },
+                  splits: [{ startTime: iso(w.start), endTime: iso(w.start + (w.end - w.start) / 2), metricsSummary: { distanceMillimeters: "1000000" } }],
+                },
+              })),
+          ],
+        });
+      }
+      if (type === "steps") {
+        return Response.json({
+          dataPoints: (activity?.steps ?? [])
+            .filter((s) => local(s.t) >= from && local(s.t) < to)
+            .map((s) => ({ steps: { interval: interval(s.t, s.t + 60_000), count: String(s.count) } })),
+        });
+      }
+      if (type === "sedentary-period") {
+        return Response.json({
+          dataPoints: (activity?.sitting ?? []).filter((s) => local(s.start) >= from && local(s.start) < to).map((s) => ({ sedentaryPeriod: { interval: interval(s.start, s.end) } })),
+        });
+      }
+      if (type === "sleep" && activity) {
+        return Response.json({
+          dataPoints: activity.sleep.filter((s) => local(s.end) >= from && local(s.end) < to).map((s) => ({ sleep: { interval: interval(s.start, s.end), summary: {} } })),
         });
       }
       if (type === "heart-rate") {
@@ -100,9 +145,9 @@ const send = (method: string, body: unknown): RequestInit => ({
 });
 const post = { method: "POST", headers: { origin: BASE } };
 
-function setup(env: Record<string, string> = {}, extra: { syncBudgetMs?: number; wearable?: WearableData } = {}) {
+function setup(env: Record<string, string> = {}, extra: { syncBudgetMs?: number; wearable?: WearableData; activity?: FakeActivity } = {}) {
   const wearable = extra.wearable ?? simulateWearable(leagueSessions(), "Usama", { seed: 3 }).wearable;
-  const net = fakeInternet(wearable);
+  const net = fakeInternet(wearable, extra.activity);
   const kv = memoryKv();
   const app = createApp({
     kv,
@@ -461,6 +506,104 @@ test("without an OpenAI key the AI explains how to switch it on", async () => {
   const res = await reply(await open("/api/ai", send("POST", { scope: "overview" })));
   assert.equal(res.ok, false);
   assert.match(res.message, /OPENAI_API_KEY/);
+});
+
+test("steps, sitting, walks and runs sync, and walks can be sorted, retimed, added and undone", async () => {
+  const DAY = 86_400_000;
+  const H = 3_600_000;
+  const MIN = 60_000;
+  // Yesterday, midnight on the tracker's clock (UTC+5).
+  const y0 = Math.floor((Date.now() + TRACKER_OFFSET) / DAY) * DAY - TRACKER_OFFSET - DAY;
+  const yesterday = new Date(y0 + TRACKER_OFFSET).toISOString().slice(0, 10);
+  const walk = y0 + 17 * H;
+  const run = walk + 40 * MIN;
+  const minutes = (from: number, n: number, count: number) => Array.from({ length: n }, (_, i) => ({ t: from + i * MIN, count }));
+  const activity: FakeActivity = {
+    steps: [...minutes(y0 + 8 * H, 10, 50), ...minutes(y0 + 12 * H, 20, 100), ...minutes(walk, 30, 110), ...minutes(run, 20, 170)],
+    sitting: [
+      { start: y0 - 2 * H, end: y0 + 7 * H },
+      { start: y0 + 9 * H, end: y0 + 11 * H },
+      { start: y0 + 14 * H, end: y0 + 14 * H + 40 * MIN },
+    ],
+    sleep: [{ start: y0 - H, end: y0 + 6.5 * H }],
+    walks: [
+      { id: "walk-1", type: "WALKING", start: walk, end: walk + 30 * MIN, distanceM: 2500, steps: 3300 },
+      { id: "run-1", type: "RUNNING", start: run, end: run + 20 * MIN, distanceM: 3200, steps: 3400 },
+    ],
+  };
+  const heartRate: WearableData["heartRate"] = [];
+  for (let t = walk - 5 * MIN; t < run + 25 * MIN; t += 5000) heartRate.push({ t, bpm: t >= run ? 150 : t < walk + 30 * MIN ? 112 : 95 });
+  const wearable: WearableData = { provider: "test", syncedAt: 0, recordings: [], heartRate, daily: [] };
+  const { app, open, net } = setup({}, { wearable, activity });
+  await signIn(open, "walker@example.com");
+  await connect(open);
+
+  const synced = await reply(await open("/sync", post));
+  assert.equal(synced.ok, true, synced.message);
+  assert.match(synced.message, /2 walks and runs/);
+  const data = ((await (await open("/api/data")).json()) as { data: { activity: any } }).data;
+  const day = data.activity.days.find((d: { date: string }) => d.date === yesterday);
+  assert.equal(day.steps, 9200, "the whole day's steps");
+  assert.deepEqual(day.sits, [[390, 420], [540, 660], [840, 880]], "sitting with sleep cut out, in local minutes");
+  assert.equal(day.sitMinutes, 190);
+  assert.equal(day.longestSit, 120);
+  assert.equal(day.longSits, 1, "one sit of an hour or more");
+  assert.equal(day.workoutSteps, 3400, "only the run counts until the walk is sorted");
+
+  const byId = (a: any, id: string) => a.walks.find((w: { id: string }) => w.id === id);
+  const w1 = byId(data.activity, "walk-1");
+  assert.equal(w1.tag, "review", "a walk the tracker spotted waits to be sorted");
+  assert.equal(w1.origin, "auto");
+  assert.equal(w1.suggestion, "workout", "5 km/h at 110 steps a minute looks like a workout");
+  assert.equal(w1.steps, 3300);
+  assert.equal(w1.distanceKm, 2.5);
+  assert.equal(w1.paceSecPerKm, 720);
+  assert.ok(w1.hr && Math.abs(w1.hr.avg - 112) < 1, "heart rate from the walk's own window");
+  assert.ok(w1.beatsPerKm > 0);
+  assert.equal(w1.splits.length, 1);
+  assert.equal(byId(data.activity, "run-1").tag, "workout", "runs count as workouts");
+
+  const mall = await reply(await open("/api/walks", send("POST", { id: "walk-1", tag: "everyday", label: "Mall" })));
+  assert.equal(mall.ok, true, mall.message);
+  assert.equal(byId(mall.state.data.activity, "walk-1").label, "Mall");
+
+  // Started 10 minutes late: its steps are counted again from the minutes, distance scaled to match.
+  const retimed = await reply(await open("/api/walks", send("POST", { id: "walk-1", startedAt: walk + 10 * MIN, endedAt: walk + 30 * MIN })));
+  const r1 = byId(retimed.state.data.activity, "walk-1");
+  assert.equal(r1.edited, true);
+  assert.equal(r1.steps, 2200);
+  assert.equal(r1.distanceKm, 1.67);
+  assert.equal(r1.label, "Mall", "what it was is kept");
+
+  const added = await reply(await open("/api/walks", send("POST", { kind: "walk", startedAt: y0 + 12 * H, endedAt: y0 + 12 * H + 20 * MIN, tag: "workout", note: { text: "Lunch walk", rpe: 3 } })));
+  assert.equal(added.ok, true, added.message);
+  const mine = byId(added.state.data.activity, added.id);
+  assert.equal(mine.origin, "manual");
+  assert.equal(mine.steps, 2000, "steps from the tracker's minutes");
+  assert.equal(mine.distanceFrom, "steps");
+  assert.ok(Math.abs(mine.distanceKm - 1.52) < 0.01, `${mine.distanceKm} km from your usual stride`);
+  assert.equal(added.state.notes[added.id].rpe, 3);
+  assert.equal(added.state.data.activity.days.find((d: { date: string }) => d.date === yesterday).workoutSteps, 5400, "the run and the walk added");
+  assert.equal((await open("/api/walks", send("POST", { id: added.id, tag: "hidden" }))).status, 400, "a walk you added is deleted, not hidden");
+
+  const undone = await reply(await open("/api/walks/walk-1", { method: "DELETE", headers: { origin: BASE } }));
+  const back = byId(undone.state.data.activity, "walk-1");
+  assert.equal(back.steps, 3300);
+  assert.equal(back.tag, "review", "undo goes back to the tracker's version");
+  const gone = await reply(await open(`/api/walks/${added.id}`, { method: "DELETE", headers: { origin: BASE } }));
+  assert.equal(byId(gone.state.data.activity, added.id), undefined);
+  assert.equal(gone.state.notes[added.id], undefined, "its note goes too");
+
+  assert.equal((await reply(await open("/api/notes/run-1", send("PUT", { text: "Easy", rpe: 4 })))).ok, true, "walks take notes too");
+  const goal = await reply(await open("/api/settings", send("PUT", { sitGoalMin: 30 })));
+  assert.equal(goal.state.data.activity.days.find((d: { date: string }) => d.date === yesterday).longSits, 3, "the sitting goal is yours to set");
+  assert.equal((await open("/api/settings", send("PUT", { sitGoalMin: 5 }))).status, 400);
+  assert.equal((await browser(app)("/api/walks", send("POST", { id: "walk-1", tag: "workout" }))).status, 401, "visitors can't sort walks");
+
+  // A second sync downloads no heart rate again for walks that already have it.
+  const before = net.calls.length;
+  assert.equal((await reply(await open("/sync", post))).ok, true);
+  assert.equal(net.calls.slice(before).filter((c) => c.includes("/dataTypes/heart-rate/")).length, 0);
 });
 
 test("a sync that runs out of time resumes where it stopped", async () => {

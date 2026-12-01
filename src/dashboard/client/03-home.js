@@ -15,6 +15,7 @@ PAGES.home = () => {
         h("p", { class: "body-medium muted", text: dfLong.format(Date.now()) }),
       ),
       setupCards(),
+      todayGrid(),
       sportChips(sport, (v) => {
         prefs.set("sport", v);
         render();
@@ -76,7 +77,7 @@ function setupCards() {
             h("h2", { class: "title-medium", text: `Welcome${S.name ? `, ${S.name}` : ""}! Let's connect your health data` }),
             h("p", {
               class: "body-medium muted",
-              text: "The journal reads your Fitbit workouts, heart rate, resting heart rate, HRV and sleep from Google Health (read-only). Google will ask you to allow it: tick all three boxes.",
+              text: "The journal reads your Fitbit workouts, heart rate, steps, sitting time, resting heart rate, HRV and sleep from Google Health (read-only). Google will ask you to allow it: tick all three boxes.",
             }),
             h("div", { class: "row wrap" }, h("a", { class: "btn filled", href: "/connect" }, icon("link"), "Connect my health data"), h("a", { class: "btn text", href: href("log") }, "Later")),
           ),
@@ -457,12 +458,14 @@ function aiCard({ key, request, title, blurb, cls = "half" }) {
  */
 function trainingLoadCard() {
   const now = Date.now();
-  const sum = (days) => allMatches().filter((m) => m.hr && m.hr.load && m.startedAt >= now - days * 86_400_000).reduce((a, m) => a + m.hr.load, 0);
+  // Matches and the walks and runs that count as workouts: load is load, whatever made it.
+  const loads = [...allMatches(), ...workouts()].filter((x) => x.hr && x.hr.load).map((x) => [x.startedAt, x.hr.load]);
+  const sum = (days) => loads.filter(([t]) => t >= now - days * 86_400_000).reduce((a, [, load]) => a + load, 0);
   const acute = sum(7);
   const chronic = sum(28) / 4;
   const card = h("div", { class: "card half" }, cardHead("Training load", "bolt"));
   if (!chronic) {
-    card.append(h("p", { class: "body-medium muted", text: "Needs a few weeks of matches with heart rate. Compares this week's load with your usual week." }));
+    card.append(h("p", { class: "body-medium muted", text: "Needs a few weeks of matches or workouts with heart rate. Compares this week's load with your usual week." }));
     return card;
   }
   const ratio = acute / chronic;
@@ -478,7 +481,224 @@ function trainingLoadCard() {
     h("div", { class: "row", style: "align-items:baseline;gap:10px" }, h("span", { class: "stat-value num", text: two(ratio) }), h("span", { class: "title-medium", text: label })),
     h("div", { class: `progress${cls ? ` ${cls}` : ""}`, style: "margin:10px 0", role: "img", "aria-label": `Load ratio ${two(ratio)}` }, h("i", { style: `width:${Math.min(100, (ratio / 2) * 100)}%` })),
     h("p", { class: "body-medium", text: note }),
-    h("p", { class: "body-small muted", style: "margin-top:6px", text: `Last 7 days ${int(acute)} · usual week ${int(chronic)} (last 28 days ÷ 4)` }),
+    h("p", { class: "body-small muted", style: "margin-top:6px", text: `Last 7 days ${int(acute)} · usual week ${int(chronic)} (last 28 days ÷ 4). Matches and workouts.` }),
   );
   return card;
+}
+
+// ---------- today: sitting, steps, walks to sort ----------
+const DAY_MS = 86_400_000;
+const dfWeekday = new Intl.DateTimeFormat(undefined, { weekday: "narrow" });
+/** Local dates (YYYY-MM-DD), oldest first, ending today. */
+function lastDays(n) {
+  return Array.from({ length: n }, (_, i) => dayKey(Date.now() - (n - 1 - i) * DAY_MS));
+}
+/** A local date at noon, for formatting it. */
+const atNoon = (date) => {
+  const [y, mo, d] = date.split("-").map(Number);
+  return new Date(y, mo - 1, d, 12).getTime();
+};
+
+/**
+ * This week against the week before, over complete days (today is still going). `pick` returns a
+ * day's value or null when there's no data that day.
+ */
+function weekCompare(pick) {
+  const days = lastDays(15).slice(0, -1);
+  const avg = (dates) => mean(dates.map((d) => pick(dayByDate(d))).filter((v) => v != null));
+  const vals = (dates) => dates.map((d) => pick(dayByDate(d))).filter((v) => v != null).length;
+  const week = days.slice(-7);
+  const before = days.slice(0, 7);
+  return { now: avg(week), nowDays: vals(week), before: vals(before) >= 3 ? avg(before) : null };
+}
+
+/** Days in a row, up to today, without a sit as long as your goal (today counts once it has data). */
+function sitStreak() {
+  const today = dayByDate(dayKey(Date.now()));
+  if (today && today.sits.length && today.longSits > 0) return { days: 0, brokenToday: true };
+  let days = today && today.sits.length ? 1 : 0;
+  for (let i = 1; i < 400; i++) {
+    const d = dayByDate(dayKey(Date.now() - i * DAY_MS));
+    if (!d || !d.sits.length || d.longSits > 0) break;
+    days++;
+  }
+  return { days, brokenToday: false };
+}
+
+function todayGrid() {
+  const a = activity();
+  if (!a) {
+    if (!EDIT || !S.google || !S.google.connected) return null;
+    return h(
+      "div",
+      { class: "card tonal", style: "margin-bottom:16px" },
+      h("div", { class: "banner" }, icon("steps"), h("p", { class: "body-medium", text: "Your steps, sitting time, walks and runs appear here after your next sync." })),
+      h("div", { class: "card-foot" }, h("button", { class: "btn tonal", type: "button", disabled: syncing, onclick: () => syncNow() }, icon("sync"), "Sync now")),
+    );
+  }
+  const review = allWalks().filter((w) => w.tag === "review");
+  const cards = [
+    review.length ? reviewNudge(review) : null,
+    a.days.some((d) => d.sits.length) ? sittingCard(a) : null,
+    a.days.some((d) => d.steps != null) ? stepsCard() : null,
+  ].filter(Boolean);
+  return cards.length ? h("div", { class: "grid", style: "margin-bottom:16px" }, cards) : null;
+}
+
+function reviewNudge(review) {
+  const n = review.length;
+  return h(
+    "a",
+    { class: "card accent link wide", href: href("activity") },
+    h(
+      "div",
+      { class: "banner" },
+      icon("directions_walk"),
+      h(
+        "div",
+        { class: "li-body" },
+        h("h2", { class: "title-medium", text: `${n} walk${n === 1 ? "" : "s"} to sort` }),
+        h("p", { class: "body-medium muted", text: "Workout or everyday walking? One tap each, so a trip to the shops doesn't count against your stamina." }),
+      ),
+      icon("arrow_forward"),
+    ),
+  );
+}
+
+function sittingCard(a) {
+  const todayKey = dayKey(Date.now());
+  const today = dayByDate(todayKey);
+  const goal = a.sitGoalMin;
+  const cmp = weekCompare((d) => (d && d.sits.length ? d.sitMinutes : null));
+  let trendNode = null;
+  if (cmp.now != null && cmp.before != null) {
+    const diff = cmp.now - cmp.before;
+    trendNode =
+      Math.abs(diff) < 10
+        ? h("span", { class: "delta" }, icon("trending_flat"), "About the same as the week before")
+        : h("span", { class: `delta ${diff < 0 ? "good" : "bad"}` }, icon(diff < 0 ? "trending_down" : "trending_up"), `${duration(Math.abs(diff))} a day ${diff < 0 ? "less" : "more"} than the week before`);
+  } else if (cmp.now != null) {
+    trendNode = h("span", { class: "delta" }, `${duration(cmp.now)} a day on average over ${cmp.nowDays} day${cmp.nowDays === 1 ? "" : "s"}`);
+  }
+  const streak = sitStreak();
+  const streakText = streak.brokenToday
+    ? `You've sat for ${goal}+ minutes in one go today. Get up and move for a few minutes every hour.`
+    : streak.days >= 2
+      ? `${streak.days} days in a row with no sit over ${goal} minutes. Keep it going.`
+      : `Goal: no sit longer than ${goal} minutes.`;
+  return h(
+    "div",
+    { class: "card half" },
+    cardHead("Sitting", "chair", h("a", { class: "icon-btn", href: href("activity"), "aria-label": "More on sitting", title: "More" }, icon("arrow_forward"))),
+    h(
+      "div",
+      { class: "row", style: "align-items:baseline;gap:10px;flex-wrap:wrap" },
+      h("span", { class: "stat-value", text: today && today.sits.length ? duration(today.sitMinutes) : "–" }),
+      h("span", { class: "body-medium muted", text: today && today.sits.length ? "today so far" : "nothing for today yet" }),
+    ),
+    today && today.sits.length
+      ? h("p", { class: "body-small muted", text: `Longest ${duration(today.longestSit)} · ${today.longSits} sit${today.longSits === 1 ? "" : "s"} of ${goal}+ min` })
+      : null,
+    h("div", { style: "margin-top:12px" }, chartBox(sittingBars(lastDays(7), { height: 92 }))),
+    trendNode ? h("div", { style: "margin-top:8px" }, trendNode) : null,
+    h("p", { class: `body-small${streak.brokenToday ? "" : " muted"}`, style: "margin-top:8px", text: streakText }),
+  );
+}
+
+/** Hours sitting per day, today's bar stronger, your average dashed. */
+function sittingBars(dates, o = {}) {
+  const todayKey = dayKey(Date.now());
+  const sat = dates.map((date) => {
+    const d = dayByDate(date);
+    return d && d.sits.length ? d : null;
+  });
+  const past = sat.filter((d, i) => d && dates[i] !== todayKey).map((d) => d.sitMinutes / 60);
+  return barsChart(
+    dates.map((date, i) => {
+      const d = sat[i];
+      const isToday = date === todayKey;
+      return {
+        v: d ? d.sitMinutes / 60 : null,
+        x: dates.length > 10 ? ((dates.length - 1 - i) % 7 === 0 ? dfDate.format(atNoon(date)) : "") : dfWeekday.format(atNoon(date)),
+        strong: isToday,
+        color: isToday ? "var(--c-blue)" : "color-mix(in srgb, var(--c-blue) 55%, transparent)",
+        label: d ? `${dfDay.format(atNoon(date))}: sat ${duration(d.sitMinutes)}` : `${dfDay.format(atNoon(date))}: no data`,
+        tip: d
+          ? () => [
+              { head: `${isToday ? "Today so far" : dfDay.format(atNoon(date))}` },
+              { value: duration(d.sitMinutes), label: "sitting", key: "var(--c-blue)" },
+              { value: duration(d.longestSit), label: "longest in one go" },
+              { value: String(d.longSits), label: `sits of ${activity().sitGoalMin}+ min` },
+            ]
+          : null,
+      };
+    }),
+    { aria: "Hours sitting per day", avg: past.length ? mean(past) : null, height: o.height || 110, barMax: o.barMax },
+  );
+}
+
+function stepsCard() {
+  const todayKey = dayKey(Date.now());
+  const today = dayByDate(todayKey);
+  const cmp = weekCompare((d) => (d && d.steps != null ? d.steps : null));
+  let trendNode = null;
+  if (cmp.now != null && cmp.before) {
+    const d = (cmp.now - cmp.before) / cmp.before;
+    trendNode =
+      Math.abs(d) < 0.03
+        ? h("span", { class: "delta" }, icon("trending_flat"), `About the same as the week before (${int(cmp.now)} a day)`)
+        : h("span", { class: `delta ${d > 0 ? "good" : "bad"}` }, icon(d > 0 ? "trending_up" : "trending_down"), `${Math.abs(Math.round(d * 100))}% ${d > 0 ? "more" : "fewer"} than the week before (${int(cmp.now)} a day)`);
+  } else if (cmp.now != null) {
+    trendNode = h("span", { class: "delta" }, `${int(cmp.now)} a day on average over ${cmp.nowDays} day${cmp.nowDays === 1 ? "" : "s"}`);
+  }
+  return h(
+    "div",
+    { class: "card half" },
+    cardHead("Steps", "steps", h("a", { class: "icon-btn", href: href("activity"), "aria-label": "More on steps", title: "More" }, icon("arrow_forward"))),
+    h(
+      "div",
+      { class: "row", style: "align-items:baseline;gap:10px;flex-wrap:wrap" },
+      h("span", { class: "stat-value", text: today && today.steps != null ? int(today.steps) : "–" }),
+      h("span", { class: "body-medium muted", text: today && today.steps != null ? "today" : "nothing for today yet" }),
+    ),
+    today && today.steps != null
+      ? h("p", { class: "body-small muted", text: today.workoutSteps ? `${int(today.workoutSteps)} of them in workouts` : "None in workouts yet today" })
+      : null,
+    h("div", { style: "margin-top:12px" }, chartBox(stepBars(lastDays(7), { height: 92 }))),
+    legend([
+      ["swatch", "color-mix(in srgb, var(--c-blue) 40%, transparent)", "All day"],
+      ["swatch", "var(--c-win-fill)", "In workouts"],
+    ]),
+    trendNode ? h("div", { style: "margin-top:8px" }, trendNode) : null,
+  );
+}
+
+/** Steps per day, with the part walked or run as workouts at the bottom of each bar. */
+function stepBars(dates, o = {}) {
+  const todayKey = dayKey(Date.now());
+  const past = dates.filter((date) => date !== todayKey).map((date) => dayByDate(date)).filter((d) => d && d.steps != null).map((d) => d.steps);
+  return barsChart(
+    dates.map((date, i) => {
+      const d = dayByDate(date);
+      const isToday = date === todayKey;
+      const has = d && d.steps != null;
+      return {
+        v: has ? d.steps : null,
+        part: has ? d.workoutSteps : 0,
+        partColor: "var(--c-win-fill)",
+        x: dates.length > 10 ? ((dates.length - 1 - i) % 7 === 0 ? dfDate.format(atNoon(date)) : "") : dfWeekday.format(atNoon(date)),
+        strong: isToday,
+        color: isToday ? "color-mix(in srgb, var(--c-blue) 70%, transparent)" : "color-mix(in srgb, var(--c-blue) 40%, transparent)",
+        label: has ? `${dfDay.format(atNoon(date))}: ${int(d.steps)} steps` : `${dfDay.format(atNoon(date))}: no data`,
+        tip: has
+          ? () => [
+              { head: isToday ? "Today so far" : dfDay.format(atNoon(date)) },
+              { value: int(d.steps), label: "steps", key: "var(--c-blue)" },
+              { value: int(d.workoutSteps), label: "in workouts", key: "var(--c-win-fill)" },
+            ]
+          : null,
+      };
+    }),
+    { aria: "Steps per day", avg: past.length ? mean(past) : null, height: o.height || 110, min: 1000, barMax: o.barMax },
+  );
 }

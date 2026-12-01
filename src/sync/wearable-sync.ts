@@ -127,8 +127,8 @@ function covered(samples: HrSample[], r: Recording): number {
 }
 
 /** Overlapping download windows (back-to-back matches) are fetched once. */
-function groupOverlapping(jobs: Job[]): { range: TimeRange; jobs: Job[] }[] {
-  const out: { range: TimeRange; jobs: Job[] }[] = [];
+export function groupOverlapping<J extends { range: TimeRange }>(jobs: J[]): { range: TimeRange; jobs: J[] }[] {
+  const out: { range: TimeRange; jobs: J[] }[] = [];
   for (const j of [...jobs].sort((a, b) => a.range.from - b.range.from)) {
     const last = out[out.length - 1];
     if (last && j.range.from <= last.range.to) {

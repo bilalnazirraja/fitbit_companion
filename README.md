@@ -1,8 +1,9 @@
 # Performance Journal
 
-A sports journal for **squash, padel and golf**. Score a match live as you play, or log it after;
-your Fitbit adds the heart rate through the Google Health API. Anyone can sign in with Google and
-keep their own private journal. The owner's journal doubles as a public demo.
+A sports journal for **squash, padel and golf**, plus your **walks, runs, steps and sitting time**.
+Score a match live as you play, or log it after; your Fitbit adds the heart rate through the Google
+Health API. Anyone can sign in with Google and keep their own private journal. The owner's journal
+doubles as a public demo.
 
 ## Run your own
 
@@ -49,6 +50,16 @@ Local: `npm install`, put the same variables in `.env`, `npm run serve` → http
   times), so a strong opponent or an off day isn't mistaken for a pattern.
 - **Match times:** live scoring times every point or hole. Matches logged afterwards use rough
   times, which snap to the Fitbit workout that covers them.
+- **Sitting:** the tracker's sitting-still time each day, with sleep left out. Your goal is no sit
+  longer than an hour (change it in Settings); days that meet it build a streak.
+- **Steps:** the whole day's steps, and how many of them came in walks and runs counted as workouts.
+- **Walks and runs:** what your Fitbit records (spotted by itself, or started in the Google Health
+  app), or added by hand. Walks it spots wait for you to say what they were: a workout, everyday
+  walking (the mall, errands) or not a walk. Only workouts count towards stamina. Change a walk's
+  times and its steps are counted again minute by minute. A walk during a logged match is part of
+  that match. Steps, sitting and walks are kept from 30 Nov 2026 (or a week before a journal's
+  first sync); GPS routes aren't shown.
+- **Effort per km:** heartbeats above resting for each km of a workout. It drops as stamina improves.
 - **AI coach:** sends only summary numbers and your notes, answers under 90 words, saves answers so
   unchanged data is never paid for twice, and stops at the monthly cap.
 

@@ -56,11 +56,18 @@ function profileCard() {
       : S.data.hrMax
         ? `Empty uses ${S.data.hrMax} bpm, the highest seen in your matches. Set it if you know yours.`
         : "Used for zones and load. Leave empty to use the highest seen in your matches.";
+  const sitGoal = h("input", { type: "number", inputmode: "numeric", min: "15", max: "240", step: "5", value: String(st.sitGoalMin) });
   return h(
     "div",
     { class: "card half" },
     cardHead("You", "person"),
-    h("div", { class: "stack" }, field("Name", name), field("Max heart rate (bpm)", hrMax, help)),
+    h(
+      "div",
+      { class: "stack" },
+      field("Name", name),
+      field("Max heart rate (bpm)", hrMax, help),
+      field("Longest sit (minutes)", sitGoal, "Your goal: get up before sitting this long. Sits this long or longer are counted against you."),
+    ),
     h(
       "div",
       { class: "card-foot", style: "justify-content:flex-end" },
@@ -68,7 +75,7 @@ function profileCard() {
         class: "btn tonal",
         type: "button",
         text: "Save",
-        onclick: () => saveSettings({ name: name.value, hrMax: hrMax.value === "" ? null : Number(hrMax.value) }),
+        onclick: () => saveSettings({ name: name.value, hrMax: hrMax.value === "" ? null : Number(hrMax.value), sitGoalMin: Number(sitGoal.value) }),
       }),
     ),
   );

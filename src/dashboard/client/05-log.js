@@ -63,6 +63,21 @@ function chooserView() {
         h("h2", { class: "title-small muted", text: "Which sport?" }),
         h("div", { class: "choices" }, SPORT_KEYS.map((k) => big(SPORT[k].label, null, sport === k ? "check" : SPORT[k].icon, () => pick(k), sport === k))),
         sport
+          ? null
+          : [
+              h("h2", { class: "title-small muted", style: "margin-top:8px", text: "Or a walk or run your Fitbit missed" }),
+              h(
+                "div",
+                { class: "choices" },
+                Object.entries(KIND).map(([k, kind]) =>
+                  big(kind.label, null, kind.icon, () => {
+                    chooserSport = null;
+                    go("addwalk", k);
+                  }),
+                ),
+              ),
+            ],
+        sport
           ? [
               h("h2", { class: "title-small muted", style: "margin-top:8px", text: "Are you playing now?" }),
               h(

@@ -55,17 +55,19 @@ function summaryTiles(sport, sum) {
   return h("div", { class: "stats four" }, tiles.map((t) => h("div", { class: "tile" }, t)));
 }
 
-/** "Up 12% over your last 5 matches" when there's enough to compare, else a count. */
+/** "Up 12% over your last 5 matches" when there's enough to compare, else a count. `o.noun` is "match" unless set. */
 function trend(vals, o) {
-  if (vals.length < 6) return `${vals.length} match${vals.length === 1 ? "" : "es"} with data so far: trends show from 6.`;
+  const single = o.noun || "match";
+  const many = o.nouns || "matches";
+  if (vals.length < 6) return `${vals.length} ${vals.length === 1 ? single : many} with data so far: trends show from 6.`;
   const recent = mean(vals.slice(-5));
   const before = mean(vals.slice(-10, -5));
   if (!before) return "";
   const d = (recent - before) / before;
-  if (Math.abs(d) < 0.03) return `Steady: your last 5 matches are level with the 5 before (${o.fmt(recent)}).`;
+  if (Math.abs(d) < 0.03) return `Steady: your last 5 ${many} are level with the 5 before (${o.fmt(recent)}).`;
   const better = o.lowerIsBetter == null ? null : (d < 0) === o.lowerIsBetter;
   const verdict = better == null ? "" : better ? ` ${o.good}` : ` ${o.bad}`;
-  return `${o.label} is ${d > 0 ? "up" : "down"} ${Math.abs(Math.round(d * 100))}% over your last 5 matches (${o.fmt(recent)} vs ${o.fmt(before)}).${verdict}`;
+  return `${o.label} is ${d > 0 ? "up" : "down"} ${Math.abs(Math.round(d * 100))}% over your last 5 ${many} (${o.fmt(recent)} vs ${o.fmt(before)}).${verdict}`;
 }
 
 function trendPoints(list, pick, describe) {
@@ -90,12 +92,14 @@ function trendCard(title, iconName, points, o) {
     { class: "card half" },
     cardHead(title, iconName),
     h("p", { class: "body-medium", style: "margin-bottom:12px", text: trend(points.map((p) => p.v), o) }),
-    chartBox(trendChart(points, { aria: `${title} per match, oldest to newest`, color: o.color, fmt: o.axis || o.fmt })),
-    legend([
-      ["dot", "var(--c-win-fill)", "Won"],
-      ["dot", "var(--c-loss-fill)", "Lost"],
-      ["line", "var(--md-on-surface-variant)", "Average"],
-    ]),
+    chartBox(trendChart(points, { aria: `${title} per ${o.noun || "match"}, oldest to newest`, color: o.color, fmt: o.axis || o.fmt })),
+    legend(
+      o.legend || [
+        ["dot", "var(--c-win-fill)", "Won"],
+        ["dot", "var(--c-loss-fill)", "Lost"],
+        ["line", "var(--md-on-surface-variant)", "Average"],
+      ],
+    ),
     o.note ? h("p", { class: "body-small muted", style: "margin-top:8px", text: o.note }) : null,
   );
 }

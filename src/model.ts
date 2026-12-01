@@ -94,7 +94,42 @@ export interface Recording {
     calories?: number;
     activeMs?: number;
     zonesMs?: Record<string, number>;
+    /** Walks and runs. */
+    distanceM?: number;
+    steps?: number;
+    elevationM?: number;
+    cadenceSpm?: number;
+    vo2max?: number;
   };
+  /** The tracker's splits (every km or mile). */
+  splits?: { start: number; end: number; distanceM: number | null; activeMs: number | null }[];
+  /** Tracked with the phone's GPS, so started in the app rather than spotted by the tracker. */
+  hasGps?: boolean;
+  /** How Google Health says it was recorded, e.g. PASSIVELY_MEASURED, ACTIVELY_MEASURED, MANUAL. */
+  recordingMethod?: string;
+}
+
+/** Steps in one minute, as the tracker counted them. */
+export interface StepMinute {
+  /** Start of the minute. */
+  t: number;
+  count: number;
+  /** Local calendar date of the minute, YYYY-MM-DD. */
+  date: string;
+}
+
+/** A stretch of time: sitting still, or asleep. */
+export interface Stretch {
+  start: number;
+  end: number;
+  utcOffsetMinutes: number;
+}
+
+/** Everyday activity for a run of local dates. */
+export interface ActivityBatch {
+  steps: StepMinute[];
+  sitting: Stretch[];
+  sleep: Stretch[];
 }
 
 /** Pre-match state: how recovered/rested you were that day. */
@@ -128,4 +163,6 @@ export interface WearableProvider {
   heartRate(range: TimeRange): Promise<HrSample[]>;
   /** Inclusive local dates, YYYY-MM-DD. */
   daily?(fromDate: string, toDate: string): Promise<DailyContext[]>;
+  /** Steps, sitting and sleep over inclusive local dates. */
+  activity?(fromDate: string, toDate: string): Promise<ActivityBatch>;
 }

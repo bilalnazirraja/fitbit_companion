@@ -147,14 +147,18 @@ function zoneBar(zones) {
   );
 }
 
-/** Rounded bars, one per item ({ v, color, tip }), with an optional average line. */
+/**
+ * Rounded bars, one per item ({ v, color, tip }), with an optional average line. An item's `part`
+ * (drawn in `partColor` from the bottom) shows a share of it; `x` labels it under the axis.
+ */
 function barsChart(items, o) {
   return (W) => {
-    const H = o.height || 132;
-    const m = { t: 10, r: 4, b: 4, l: 4 };
+    const labelled = items.some((i) => i.x);
+    const H = (o.height || 132) + (labelled ? 18 : 0);
+    const m = { t: 10, r: 4, b: labelled ? 22 : 4, l: 4 };
     const n = Math.max(1, items.length);
     const band = (W - m.l - m.r) / n;
-    const bw = Math.max(4, Math.min(18, band * 0.55));
+    const bw = Math.max(4, Math.min(o.barMax || 18, band * 0.55));
     const vals = items.map((i) => i.v).filter((v) => v != null);
     const max = Math.max(o.min || 1, ...vals) * 1.05;
     const ih = H - m.t - m.b;
@@ -167,6 +171,7 @@ function barsChart(items, o) {
     const hits = [];
     items.forEach((it, i) => {
       const x = m.l + band * i + (band - bw) / 2;
+      if (it.x) root.append(s("text", { x: x + bw / 2, y: H - 6, class: it.strong ? "tick strong" : "tick", "text-anchor": "middle", text: it.x }));
       if (it.v == null) {
         root.append(s("circle", { cx: x + bw / 2, cy: H - m.b - 3, r: 2, style: "fill:var(--md-outline-variant)" }));
         return;
@@ -175,6 +180,10 @@ function barsChart(items, o) {
       const ht = Math.max(bw, H - m.b - top);
       const bar = s("rect", { x, y: H - m.b - ht, width: bw, height: ht, rx: bw / 2, class: "mark", style: `fill:${it.color}` });
       root.append(bar);
+      if (it.part > 0) {
+        const ph = Math.min(ht, Math.max(bw, H - m.b - y(it.part)));
+        root.append(s("rect", { x, y: H - m.b - ph, width: bw, height: ph, rx: bw / 2, style: `fill:${it.partColor}`, "pointer-events": "none" }));
+      }
       if (it.tip) {
         const hit = s("rect", { x: m.l + band * i, y: 0, width: band, height: H, fill: "transparent", class: "hit", tabindex: 0, "aria-label": it.label || "" });
         bindTip(hit, it.tip, bar);
@@ -350,7 +359,7 @@ function effortChart(m, range) {
     const x1 = range ? range[1] : Math.max(span, c.hr[c.hr.length - 1][0]);
     const iw = Math.max(40, W - pad.l - pad.r);
     const X = (sec) => pad.l + ((sec - x0) / (x1 - x0)) * iw;
-    const root = svgRoot(W, H, "Heart rate during the match");
+    const root = svgRoot(W, H, c.names ? "Heart rate during the walk" : "Heart rate during the match");
     const bottom = top + hrH;
     const plot = plotArea(root, pad.l, iw, H);
 
@@ -363,10 +372,11 @@ function effortChart(m, range) {
     }
     for (const [a, b] of c.rests) plot.append(s("rect", { x: X(a), y: top, width: Math.max(1, X(b) - X(a)), height: hrH, style: "fill:var(--rest)" }));
     c.segments.forEach(([a, b], k) => {
-      const sc = m.score[k];
+      const sc = m.score && m.score[k];
       const px = X(b) - X(a);
       const wide = px > 64;
-      const label = `${sp.part.charAt(0)}${k + 1}${wide && sc ? ` · ${sc[0]}–${sc[1]}` : ""}`;
+      // Walks and runs name their splits ("Km 2", or "K2" when narrow).
+      const label = c.names ? (wide ? c.names[k] : c.names[k].replace(/^(\w)\w* /, "$1")) : `${sp.part.charAt(0)}${k + 1}${wide && sc ? ` · ${sc[0]}–${sc[1]}` : ""}`;
       if (px > 20) plot.append(s("text", { x: (X(a) + X(b)) / 2, y: top - 8, class: "label", "text-anchor": "middle", text: label }));
       if (k > 0) plot.append(s("line", { x1: X(a), x2: X(a), y1: top, y2: bottom, class: "grid-line", "stroke-dasharray": "3 3" }));
     });
@@ -389,14 +399,16 @@ function effortChart(m, range) {
       "aria-label": "Match timeline: move along it to read the heart rate",
     });
     let focusSec = 0;
+    const what = c.names ? "walk" : "match";
     const showAt = (sec, cx, cy) => {
       focusSec = sec;
-      const rows = [{ head: sec < 0 ? "Before the match" : sec > span ? "After the match" : `${clock(sec)} in` }];
+      const rows = [{ head: sec < 0 ? `Before the ${what}` : sec > span ? `After the ${what}` : `${clock(sec)} in` }];
       const bpm = hrAt(sec);
       if (bpm != null) rows.push({ value: `${bpm} bpm`, label: S.data.hrMax ? `${Math.round((100 * bpm) / S.data.hrMax)}% of max` : "heart rate", key: "var(--c-hr)" });
       const seg = c.segments.findIndex(([a, b]) => sec >= a && sec <= b);
-      if (seg >= 0 && m.score[seg]) rows.push({ value: `${sp.part} ${seg + 1}`, label: `${m.score[seg][0]}–${m.score[seg][1]}` });
-      if (c.rests.some(([a, b]) => sec >= a && sec <= b)) rows.push({ value: "Rest", label: "between games" });
+      if (seg >= 0 && c.names) rows.push({ value: c.names[seg] });
+      else if (seg >= 0 && m.score && m.score[seg]) rows.push({ value: `${sp.part} ${seg + 1}`, label: `${m.score[seg][0]}–${m.score[seg][1]}` });
+      if (c.rests.some(([a, b]) => sec >= a && sec <= b)) rows.push(c.names ? { value: "Paused" } : { value: "Rest", label: "between games" });
       cross.setAttribute("x1", X(sec));
       cross.setAttribute("x2", X(sec));
       cross.setAttribute("visibility", "visible");

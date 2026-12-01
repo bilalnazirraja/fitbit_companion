@@ -4,6 +4,8 @@ import type {
   DailyContext,
   HrSample,
   Recording,
+  StepMinute,
+  Stretch,
   TimeRange,
   WearableProvider,
 } from "../../model.ts";
@@ -38,6 +40,12 @@ export function parseHeartRate(dp: DataPoint): HrSample | null {
   return Number.isFinite(t) && bpm !== undefined && bpm > 0 ? { t, bpm } : null;
 }
 
+/** Millimetres (as the API reports lengths) to metres. */
+const metres = (value: unknown) => {
+  const mm = num(value);
+  return mm === undefined ? undefined : mm / 1000;
+};
+
 export function parseExercise(dp: DataPoint): Recording | null {
   const ex = dp.exercise as Obj | undefined;
   const start = Date.parse(ex?.interval?.startTime ?? "");
@@ -46,6 +54,18 @@ export function parseExercise(dp: DataPoint): Recording | null {
   const m: Obj = ex.metricsSummary ?? {};
   const zones: Obj | undefined = m.heartRateZoneDurations;
   const offset = parseDuration(ex.interval.startUtcOffset);
+  // Splits default to every km (or mile); lap summaries split by distance are the fallback.
+  const rawSplits = ((ex.splits?.length ? ex.splits : (ex.splitSummaries ?? []).filter((s: Obj) => s.splitType === "DISTANCE")) ?? []) as Obj[];
+  const splits = rawSplits
+    .map((s) => ({
+      start: Date.parse(s.startTime ?? ""),
+      end: Date.parse(s.endTime ?? ""),
+      distanceM: metres(s.metricsSummary?.distanceMillimeters) ?? null,
+      activeMs: s.activeDuration ? parseDuration(s.activeDuration) || null : null,
+    }))
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
+    .sort((a, b) => a.start - b.start);
+  const method = (dp.dataSource as Obj | undefined)?.recordingMethod;
   return {
     id: String(dp.name ?? start).split("/").pop()!,
     provider: PROVIDER_ID,
@@ -69,9 +89,41 @@ export function parseExercise(dp: DataPoint): Recording | null {
             peak: parseDuration(zones.peakTime) || 0,
           }
         : undefined,
+      distanceM: metres(m.distanceMillimeters),
+      steps: num(m.steps),
+      elevationM: metres(m.elevationGainMillimeters),
+      cadenceSpm: num(m.mobilityMetrics?.avgCadenceStepsPerMinute),
+      vo2max: num(m.runVo2Max),
     },
+    ...(splits.length > 0 ? { splits } : {}),
+    ...(ex.exerciseMetadata?.hasGps === true ? { hasGps: true } : {}),
+    ...(typeof method === "string" && method ? { recordingMethod: method } : {}),
   };
 }
+
+/** Steps in one interval (a minute, at the API's resolution). */
+export function parseSteps(dp: DataPoint): StepMinute | null {
+  const s = dp.steps as Obj | undefined;
+  const t = Date.parse(s?.interval?.startTime ?? "");
+  const count = num(s?.count);
+  if (!s || !Number.isFinite(t) || count === undefined) return null;
+  const offset = parseDuration(s.interval.startUtcOffset);
+  const date = civilDate(s.interval.civilStartTime?.date) ?? isoDate(t + (Number.isFinite(offset) ? offset : 0));
+  return { t, count, date };
+}
+
+function parseStretch(interval: Obj | undefined): Stretch | null {
+  const start = Date.parse(interval?.startTime ?? "");
+  const end = Date.parse(interval?.endTime ?? "");
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  const offset = parseDuration(interval!.startUtcOffset);
+  return { start, end, utcOffsetMinutes: Number.isFinite(offset) ? offset / 60_000 : 0 };
+}
+
+/** A stretch of sitting still, as the tracker marked it. */
+export const parseSedentary = (dp: DataPoint) => parseStretch((dp.sedentaryPeriod as Obj | undefined)?.interval);
+/** Any sleep, main or nap, as a stretch of time. */
+export const parseSleepStretch = (dp: DataPoint) => parseStretch((dp.sleep as Obj | undefined)?.interval);
 
 function civilDate(d: Obj | undefined): string | null {
   if (!d?.year || !d?.month || !d?.day) return null;
@@ -162,6 +214,26 @@ export function googleHealthProvider(client: GoogleHealthClient, log: (msg: stri
         (await client.listAll("sleep", range("sleep.interval.civil_end_time"), 25)).map(parseSleep).filter(nonNull),
       );
       return mergeDaily(resting, hrv, sleep);
+    },
+
+    async activity(fromDate: string, toDate: string) {
+      const civil = (field: string, until: string) => `${field} >= "${fromDate}" AND ${field} < "${until}"`;
+      const dayAfter = isoDate(Date.parse(toDate) + DAY);
+      const steps = await optional("steps", async () =>
+        (await client.listAll("steps", civil("steps.interval.civil_start_time", dayAfter), 10_000)).map(parseSteps).filter(nonNull),
+      );
+      const sitting = await optional("sitting time", async () =>
+        (await client.listAll("sedentary-period", civil("sedentary_period.interval.civil_start_time", dayAfter), 10_000))
+          .map(parseSedentary)
+          .filter(nonNull),
+      );
+      // Sleep is taken out of the sitting time; tonight's ends tomorrow, so look a day further.
+      const sleep = await optional("sleep times", async () =>
+        (await client.listAll("sleep", civil("sleep.interval.civil_end_time", isoDate(Date.parse(toDate) + 2 * DAY)), 25))
+          .map(parseSleepStretch)
+          .filter(nonNull),
+      );
+      return { steps, sitting, sleep };
     },
   };
 }

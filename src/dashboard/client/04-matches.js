@@ -326,7 +326,8 @@ function rpeInput(value, onChange) {
   );
 }
 
-function feelCard(m) {
+/** How it felt: effort 1-10 and a comment, for a match or (noun "walk"/"run") a walk or run. */
+function feelCard(m, noun = "match") {
   const card = h("div", { class: "card half" });
   let editing = false;
   const paint = () => {
@@ -390,7 +391,7 @@ function feelCard(m) {
           ]
         : h("p", {
             class: "body-medium muted",
-            text: EDIT ? "How hard it felt and a few words make patterns (and the AI coach) far more useful." : "No notes for this match.",
+            text: EDIT ? "How hard it felt and a few words make patterns (and the AI coach) far more useful." : `No notes for this ${noun}.`,
           }),
       !note && EDIT ? h("div", { class: "card-foot" }, h("button", { class: "btn tonal", type: "button", onclick: start }, icon("edit_note"), "Add how it felt")) : null,
     );

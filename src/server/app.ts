@@ -9,21 +9,25 @@
 //   GET  /api/data                              the same data as JSON (?demo=1 for the demo)
 //   POST /api/matches                           log a match, or edit one (the body carries its id)
 //   DELETE /api/matches/:id                     delete a match you logged
-//   PUT  /api/notes/:id                         how a match felt: comment and effort (1-10)
+//   PUT  /api/notes/:id                         how a match (or walk) felt: comment and effort (1-10)
+//   POST /api/walks                             add a walk or run, or change one (what it was, times, distance)
+//   DELETE /api/walks/:id                       delete a walk you added, or undo your changes to a tracked one
 //   GET  /api/workouts?from=&to=                your watch workouts in a time range, to fill in times
 //   POST /api/ai                                an AI read on one match or on recent form (OpenAI)
-//   PUT  /api/settings                          name, max heart rate, AI model
+//   PUT  /api/settings                          name, max heart rate, sitting goal
 //   POST /me                                    which player you are in the imported squash league (owner)
 //   GET  /connect → Google → /oauth/callback    connect Google Health (Fitbit data)
-//   POST /sync                                  pull watch data for your matches, rebuild the analysis
+//   POST /sync                                  pull watch data (matches, steps, sitting, walks), rebuild the analysis
 //   GET  /cron/sync                             nightly sync of every journal (Vercel Cron, needs CRON_SECRET)
 //   GET  /manifest.webmanifest, /icon.svg       lets a phone add the app to its home screen
 import { createHash, randomBytes } from "node:crypto";
+import { buildActivity, walkDates, type ActivityView } from "../analysis/activity.ts";
 import { buildDataset, DATASET_VERSION, type Dataset } from "../analysis/dataset.ts";
 import { AiError, ask, costUsd, DEFAULT_MODEL, modelInfo, type TokenCounts } from "../ai/openai.ts";
 import { INSTRUCTIONS, matchPrompt, overviewPrompt } from "../ai/prompts.ts";
 import { renderApp, type AppState, type UsageSummary } from "../dashboard/render.ts";
 import { entryToSession, InputError, parseEntry, parseNote, SPORTS, type Sport } from "../journal/entries.ts";
+import { isUnchanged, parseWalk, type WalkEntry } from "../journal/walks.ts";
 import type { Session, WearableData } from "../model.ts";
 import { fetchLeagueState, toSessions, type LeagueState } from "../sources/club-squash-league.ts";
 import { createClient } from "../sources/google-health/client.ts";
@@ -39,6 +43,7 @@ import {
   type OAuthClient,
 } from "../sources/google-health/oauth.ts";
 import { googleHealthProvider } from "../sources/google-health/provider.ts";
+import { syncActivity, type WalkWindow } from "../sync/activity-sync.ts";
 import { syncWearable } from "../sync/wearable-sync.ts";
 import type { Kv } from "./kv.ts";
 import { loginPage, messagePage, setupPage } from "./pages.ts";
@@ -93,6 +98,8 @@ const DEFAULT_SCORES_URL = "https://club-squash-league.vercel.app/api/state";
 const DAY = 86_400_000;
 /** Saved AI answers kept; the oldest go first. */
 const MAX_INSIGHTS = 200;
+/** Steps, sitting, walks and runs are kept from this date, or from a week before a journal's first sync if that's later. */
+const ACTIVITY_FROM = "2026-11-30";
 
 export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   const { env } = deps;
@@ -213,6 +220,10 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         return deleteMatch(j, id!);
       case "PUT notes/:id":
         return saveNote(req, j, id!);
+      case "POST walks":
+        return saveWalk(req, j);
+      case "DELETE walks/:id":
+        return deleteWalk(j, id!);
       case "GET workouts":
         return workouts(url, j);
       case "POST ai":
@@ -340,9 +351,43 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   async function rebuild(j: Journal, wearable?: WearableData | null): Promise<Dataset> {
     const w = wearable === undefined ? await j.r.wearable() : wearable;
     const { sessions, me } = await mySessions(j, w);
-    const data = analyse(sessions, w, me, await j.r.settings());
+    const settings = await j.r.settings();
+    const data = analyse(sessions, w, me, settings);
+    data.activity = await activityView(j, w, data, settings);
     await j.r.saveDataset(data);
     return data;
+  }
+
+  /** Steps, sitting, walks and runs, next to the matches already analysed (a walk during one is part of it). */
+  async function activityView(j: Journal, w: WearableData | null, data: Dataset, settings: Settings): Promise<ActivityView | null> {
+    const [activity, entries] = await Promise.all([j.r.activity(), j.r.walkEntries()]);
+    if (!activity && Object.keys(entries).length === 0) return null;
+    return buildActivity({
+      activity,
+      entries,
+      stepMinutes: await j.r.stepMinutes(walkDates(activity, entries)),
+      heartRate: w?.heartRate ?? [],
+      daily: w?.daily ?? [],
+      hrMax: data.hrMax,
+      sitGoalMin: settings.sitGoalMin,
+      matches: data.matches,
+    });
+  }
+
+  /** After a change to walks or the sitting goal: only the activity part is worked out again. */
+  async function rebuildActivity(j: Journal): Promise<void> {
+    const stored = await j.r.dataset();
+    if (!stored || stored.version !== DATASET_VERSION) {
+      await rebuild(j);
+      return;
+    }
+    stored.activity = await activityView(j, await j.r.wearable(), stored, await j.r.settings());
+    await j.r.saveDataset(stored);
+  }
+
+  function activitySince(): string {
+    const weekAgo = new Date(now() - 7 * DAY).toISOString().slice(0, 10);
+    return weekAgo > ACTIVITY_FROM ? weekAgo : ACTIVITY_FROM;
   }
 
   async function dataset(j: Journal): Promise<Dataset> {
@@ -353,7 +398,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   async function state(j: Journal, flash: string | null, canEdit = true, viewer: GoogleIdentity | null = j.account): Promise<AppState> {
     const { r } = j;
     const data = await dataset(j);
-    const [token, lastSync, settings, notes, journal, scores, leagueMe, usage, insights] = await Promise.all([
+    const [token, lastSync, settings, notes, journal, scores, leagueMe, usage, insights, walkEntries] = await Promise.all([
       r.token(),
       r.syncStatus(),
       r.settings(),
@@ -363,6 +408,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       currentMe(j),
       r.aiUsage(),
       r.aiInsights(),
+      r.walkEntries(),
     ]);
     return {
       data,
@@ -373,6 +419,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       name: settings.name ?? leagueMe ?? (canEdit ? (j.account?.name?.split(" ")[0] ?? null) : null),
       notes,
       entries: Object.fromEntries(journal.map((e) => [e.id, e])),
+      walkEntries,
       league: scores ? { players: scores.players.map((p) => p.name).sort(), me: leagueMe, locked: Boolean(env.ME) } : null,
       google: { configured: Boolean(google), connected: Boolean(token), lastSync },
       ai: {
@@ -392,29 +439,44 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       const { sessions } = await mySessions(j, wearable);
       let pending = 0;
       let note = "";
-      if (sessions.length === 0) {
-        note = " Log a match, then sync to pull its heart rate.";
-      } else if (google && (await j.r.token())) {
+      if (google && (await j.r.token())) {
         const client = createClient({ getAccessToken: (force) => accessToken(j.r, force), fetch: doFetch });
-        const result = await syncWearable(googleHealthProvider(client, log), sessions, wearable ?? undefined, {
-          mine: () => true,
-          deadline,
-          log,
-        });
-        wearable = result.data;
-        pending = result.pending;
-        await j.r.saveWearable(wearable, result.changedDays);
+        const provider = googleHealthProvider(client, log);
+        const changedDays: string[] = [];
+        if (sessions.length > 0) {
+          const result = await syncWearable(provider, sessions, wearable ?? undefined, { mine: () => true, deadline, log });
+          wearable = result.data;
+          pending += result.pending;
+          changedDays.push(...result.changedDays);
+        }
+        // Everyday activity: steps, sitting, and walks and runs with their heart rate.
+        const [previous, entries] = await Promise.all([j.r.activity(), j.r.walkEntries()]);
+        const act = await syncActivity(
+          provider,
+          previous,
+          { heartRate: wearable?.heartRate ?? [], fetched: wearable?.fetched ?? [] },
+          { now: now(), since: activitySince(), windows: walkWindows(entries), deadline, log },
+        );
+        wearable = { ...(wearable ?? { provider: provider.id, recordings: [], daily: [] }), syncedAt: now(), heartRate: act.heartRate, fetched: act.fetched };
+        pending += act.pending;
+        await j.r.saveWearable(wearable, [...changedDays, ...act.changedDays]);
+        await j.r.saveActivity(act.activity, act.stepMinutes);
       } else {
         note = " Connect Google Health to add your heart rate.";
       }
       // Logged matches snap to watch workouts found just now, so the sessions are rebuilt.
-      const q = (await rebuild(j, wearable)).quality;
+      const data = await rebuild(j, wearable);
+      const q = data.quality;
+      const walks = (data.activity?.walks ?? []).filter((w) => w.tag !== "hidden" && !w.partOf).length;
       const status: SyncStatus = {
         at: now(),
         ok: true,
         pending,
         message:
-          `${q.matches} matches, ${q.withHr} with heart rate.` + (pending > 0 ? ` ${pending} workout(s) still downloading.` : "") + note,
+          `${q.matches} matches, ${q.withHr} with heart rate` +
+          (walks > 0 ? `; ${walks} ${walks === 1 ? "walk or run" : "walks and runs"}.` : ".") +
+          (pending > 0 ? ` ${pending} workout(s) still downloading.` : "") +
+          note,
       };
       await j.r.saveSyncStatus(status);
       return status;
@@ -466,7 +528,9 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
   async function saveNote(req: Request, j: Journal, id: string): Promise<Response> {
     const note = parseNote(await readJson(req), now());
     const data = await dataset(j);
-    if (!data.matches.some((m) => m.id === id)) throw new InputError("That match isn't in your journal.");
+    if (!data.matches.some((m) => m.id === id) && !data.activity?.walks.some((w) => w.id === id)) {
+      throw new InputError("That isn't in your journal.");
+    }
     const notes = await j.r.notes();
     if (note.text || note.rpe !== null) notes[id] = note;
     else delete notes[id];
@@ -479,6 +543,48 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const next = parseSettings(await readJson(req), current, modelIds);
     await j.r.saveSettings(next);
     if (next.hrMax !== current.hrMax || next.name !== current.name) await rebuild(j);
+    else if (next.sitGoalMin !== current.sitGoalMin) await rebuildActivity(j);
+    return json(200, { ok: true, state: await state(j, null) });
+  }
+
+  /** Add a walk or run, or change one: what it was, its times, distance, how it felt. */
+  async function saveWalk(req: Request, j: Journal): Promise<Response> {
+    const input = (await readJson(req)) as Record<string, unknown>;
+    const [entries, activity] = await Promise.all([j.r.walkEntries(), j.r.activity()]);
+    const id = typeof input.id === "string" && input.id ? input.id : null;
+    const tracked = id ? (activity?.walks.find((w) => w.id === id) ?? null) : null;
+    const existing = id ? entries[id] : undefined;
+    if (id && !tracked && existing?.source !== "manual") throw new InputError("That walk is no longer in your journal. Reload the page.");
+    const entry = parseWalk(input, now(), existing, tracked);
+    if (isUnchanged(entry)) delete entries[entry.id];
+    else entries[entry.id] = entry;
+    await j.r.saveWalkEntries(entries);
+    if (input.note !== undefined) {
+      const note = parseNote(input.note, now());
+      const notes = await j.r.notes();
+      if (note.text || note.rpe !== null) notes[entry.id] = note;
+      else delete notes[entry.id];
+      await j.r.saveNotes(notes);
+    }
+    await rebuildActivity(j);
+    return json(200, { ok: true, id: entry.id, state: await state(j, null) });
+  }
+
+  /** A walk you added goes; for one the tracker recorded, your changes go and its own data is back. */
+  async function deleteWalk(j: Journal, id: string): Promise<Response> {
+    const entries = await j.r.walkEntries();
+    const entry = entries[id];
+    if (!entry) throw new InputError("There's nothing to undo for that walk.");
+    delete entries[id];
+    await j.r.saveWalkEntries(entries);
+    if (entry.source === "manual") {
+      const notes = await j.r.notes();
+      if (notes[id]) {
+        delete notes[id];
+        await j.r.saveNotes(notes);
+      }
+    }
+    await rebuildActivity(j);
     return json(200, { ok: true, state: await state(j, null) });
   }
 
@@ -558,7 +664,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       const matches = data.matches.filter((m) => sport === "all" || m.sport === sport);
       if (matches.length === 0) throw new InputError("Log a match first.");
       key = `overview:${sport}`;
-      input = overviewPrompt(matches, { name, sport, summaries: data.summaries, notes });
+      input = overviewPrompt(matches, { name, sport, summaries: data.summaries, notes, activity: data.activity ?? null, now: now() });
     }
 
     const model = DEFAULT_MODEL;
@@ -639,6 +745,11 @@ const monthOf = (t: number) => new Date(t).toISOString().slice(0, 7);
 
 function flashUrl(message: string): string {
   return `/?flash=${encodeURIComponent(message)}`;
+}
+
+/** Walk times that aren't the tracker's (changed, or a walk added by hand), so their heart rate is fetched too. */
+function walkWindows(entries: Record<string, WalkEntry>): WalkWindow[] {
+  return Object.values(entries).flatMap((e) => (e.startedAt !== null && e.endedAt !== null ? [{ id: e.id, start: e.startedAt, end: e.endedAt }] : []));
 }
 
 /** An email as Google matches it: any case, stray quotes ignored, and Gmail ignores dots and +tags. */

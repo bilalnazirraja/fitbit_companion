@@ -1,5 +1,6 @@
 // What an AI insight gets to see: terse lines of summary numbers, a few hundred tokens at most,
 // never raw heart-rate samples.
+import type { ActivityView } from "../analysis/activity.ts";
 import type { MatchView, SportSummary, Summaries } from "../analysis/matches.ts";
 import type { Note } from "../journal/entries.ts";
 
@@ -7,6 +8,7 @@ export const INSTRUCTIONS =
   "You are a concise sports performance coach for one amateur player (squash, padel, golf). " +
   "Data comes from a wrist heart-rate tracker. 'usual' is the player's own average. " +
   "load = zone-weighted minutes (a minute in Z1 counts 1 ... Z5 counts 5). effort = heartbeats above resting. " +
+  "sitting = time the tracker saw them sitting still, sleep excluded. " +
   "Reply in plain text: up to 3 bullets starting '- ' on what stands out against usual, then one line starting 'Try:' with one specific tip. " +
   "Under 90 words. Use only the numbers given, never invent data, no preamble.";
 
@@ -91,10 +93,47 @@ export function matchPrompt(m: MatchView, o: MatchPromptContext): string {
   return lines.filter(Boolean).join("\n");
 }
 
+const hm = (min: number) => `${Math.floor(min / 60)}h${String(Math.round(min % 60)).padStart(2, "0")}`;
+
+/** Sitting and steps over the last week, and the walks and runs that counted as workouts: two short lines. */
+export function activityLines(a: ActivityView | null, now: number): string[] {
+  if (!a) return [];
+  // The newest day is usually today, still going, so the week is the seven days before it.
+  const done = a.days.slice(0, -1);
+  const week = done.slice(-7);
+  const before = done.slice(-14, -7);
+  const avg = (days: typeof week, pick: (d: (typeof week)[number]) => number | null) => {
+    const vals = days.map(pick).filter((v): v is number => v !== null);
+    return vals.length > 0 ? vals.reduce((x, v) => x + v, 0) / vals.length : null;
+  };
+  const sat = week.filter((d) => d.sits.length > 0);
+  const satBefore = before.filter((d) => d.sits.length > 0);
+  const out: string[] = [];
+  if (sat.length >= 2) {
+    const before7 = satBefore.length >= 3 ? ` (week before ${hm(avg(satBefore, (d) => d.sitMinutes)!)})` : "";
+    out.push(
+      `sitting per day, last ${sat.length} days: avg ${hm(avg(sat, (d) => d.sitMinutes)!)}${before7}, longest stretch ${hm(Math.max(...sat.map((d) => d.longestSit)))}, ` +
+        `${sat.reduce((n, d) => n + d.longSits, 0)} sits over their ${a.sitGoalMin}min goal`,
+    );
+  }
+  const steps = avg(week, (d) => d.steps);
+  const workouts = a.walks.filter((w) => w.tag === "workout" && !w.partOf && w.startedAt >= now - 7 * 86_400_000);
+  const kind = (k: string) => {
+    const list = workouts.filter((w) => w.kind === k);
+    const km = list.reduce((x, w) => x + (w.distanceKm ?? 0), 0);
+    return list.length > 0 ? `${list.length} ${k}${list.length === 1 ? "" : "s"} ${km.toFixed(1)}km` : null;
+  };
+  const parts = [kind("walk"), kind("run")].filter(Boolean);
+  if (steps !== null || parts.length > 0) {
+    out.push(line("last 7 days", [steps !== null && `steps avg ${Math.round(steps)}/day`, parts.length > 0 && `workouts ${parts.join(", ")}`])!);
+  }
+  return out;
+}
+
 /** Recent form: one compact row per match, newest first. */
 export function overviewPrompt(
   matches: MatchView[],
-  o: { name: string | null; sport: string; summaries: Summaries; notes: Record<string, Note> },
+  o: { name: string | null; sport: string; summaries: Summaries; notes: Record<string, Note>; activity?: ActivityView | null; now?: number },
 ): string {
   const recent = matches.slice(0, 10);
   const rows = recent.map((m) => {
@@ -130,6 +169,7 @@ export function overviewPrompt(
     header,
     ...rows,
     ...usual,
+    ...activityLines(o.activity ?? null, o.now ?? Date.now()),
   ]
     .filter(Boolean)
     .join("\n");
