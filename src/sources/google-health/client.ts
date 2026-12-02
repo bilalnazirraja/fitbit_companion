@@ -15,8 +15,8 @@ export interface ClientOptions {
 }
 
 export interface GoogleHealthClient {
-  /** GET .../dataTypes/{dataType}/dataPoints, following nextPageToken until done. */
-  listAll(dataType: string, filter: string, pageSize: number): Promise<DataPoint[]>;
+  /** GET .../dataTypes/{dataType}/dataPoints, following nextPageToken until done. `extra`: more query parameters. */
+  listAll(dataType: string, filter: string, pageSize: number, extra?: Record<string, string>): Promise<DataPoint[]>;
 }
 
 export class GoogleHealthError extends Error {
@@ -68,11 +68,11 @@ export function createClient(opts: ClientOptions): GoogleHealthClient {
   }
 
   return {
-    async listAll(dataType, filter, pageSize) {
+    async listAll(dataType, filter, pageSize, extra = {}) {
       const out: DataPoint[] = [];
       let pageToken = "";
       for (let page = 0; page < 1000; page++) {
-        const params = new URLSearchParams({ filter, pageSize: String(pageSize) });
+        const params = new URLSearchParams({ filter, pageSize: String(pageSize), ...extra });
         if (pageToken) params.set("pageToken", pageToken);
         const body = await get(`${BASE_URL}/dataTypes/${dataType}/dataPoints?${params}`);
         opts.onPage?.(dataType, filter, page, body);

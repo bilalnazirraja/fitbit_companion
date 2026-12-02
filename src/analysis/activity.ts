@@ -80,6 +80,8 @@ export interface ActivityView {
   syncedAt: number | null;
   /** No sit longer than this, in minutes. */
   sitGoalMin: number;
+  /** Who counted your steps, and what else counted them too but was left out (not added on top). */
+  stepSources: { used: string[]; ignored: string[] } | null;
   /** Oldest first. */
   days: DayView[];
   /** Newest first. */
@@ -139,7 +141,14 @@ export function buildActivity(input: ActivityInput): ActivityView | null {
       sits: d.sits,
     };
   });
-  return { since: input.activity?.since ?? null, syncedAt: input.activity?.syncedAt ?? null, sitGoalMin: input.sitGoalMin, days, walks };
+  return {
+    since: input.activity?.since ?? null,
+    syncedAt: input.activity?.syncedAt ?? null,
+    sitGoalMin: input.sitGoalMin,
+    stepSources: input.activity?.stepSources ?? null,
+    days,
+    walks,
+  };
 }
 
 /** Local dates whose minute-by-minute steps the walks need (to recount after their times change). */

@@ -11,6 +11,13 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 /** Days fetched again on every sync: the tracker can upload a day or two late. */
 const REFETCH_DAYS = 3;
+/**
+ * Bumped when days are worked out differently, so the last month is fetched again. 2: steps from
+ * one source a day (a phone's count was being added to the tracker's).
+ */
+export const ACTIVITY_VERSION = 2;
+/** Days fetched again after such a change. */
+const REDO_DAYS = 30;
 /** Days of steps and sitting kept. */
 const KEEP_DAYS = 400;
 /** A walk's heart rate that still hasn't reached the cloud after this long isn't coming. */
@@ -25,6 +32,8 @@ export interface DayActivity {
 }
 
 export interface ActivityData {
+  /** ACTIVITY_VERSION when these days were worked out. */
+  version?: number;
   /** First local date kept (YYYY-MM-DD). */
   since: string;
   syncedAt: number;
@@ -32,6 +41,8 @@ export interface ActivityData {
   days: DayActivity[];
   /** Walks and runs the tracker recorded, oldest first. */
   walks: Recording[];
+  /** Who counted the steps, and anything else that counted them too but was left out. */
+  stepSources?: { used: string[]; ignored: string[] };
 }
 
 /** A walk's time window when it isn't the tracker's: times you changed, or a walk you added. */
@@ -83,17 +94,21 @@ export async function syncActivity(
   const since = previous?.since ?? opts.since;
   // Today, wherever you are: local dates run up to 14 hours ahead of UTC.
   const toDate = day(opts.now + 14 * HOUR);
-  const recent = day(opts.now - REFETCH_DAYS * DAY);
+  // Days worked out the old way are fetched again, back to a month.
+  const redo = Boolean(previous) && previous!.version !== ACTIVITY_VERSION;
+  const recent = day(opts.now - (redo ? REDO_DAYS : REFETCH_DAYS) * DAY);
   const fromDate = previous && recent > since ? recent : since;
 
   let days = previous?.days ?? [];
   let stepMinutes: Record<string, [number, number][]> = {};
+  let stepSources = previous?.stepSources;
   if (provider.activity) {
     log(`Steps and sitting time ${fromDate} to ${toDate}`);
     // From the day before: a sit (or sleep) that started that evening runs on into the first day.
     const dayBefore = day(Date.parse(fromDate) - DAY);
     const fresh = summariseDays(await provider.activity(dayBefore, toDate), fromDate, toDate);
-    const before = new Map(days.map((d) => [d.date, d]));
+    const before = new Map(days.filter((d) => !redo || d.date < fromDate).map((d) => [d.date, d]));
+    if (fresh.stepSources.used.length > 0) stepSources = fresh.stepSources;
     for (const d of fresh.days) {
       const old = before.get(d.date);
       // A part that didn't come back this time (e.g. a permission left unticked) keeps what was there.
@@ -141,7 +156,7 @@ export async function syncActivity(
   }
 
   return {
-    activity: { since, syncedAt: opts.now, days, walks },
+    activity: { version: ACTIVITY_VERSION, since, syncedAt: opts.now, days, walks, ...(stepSources ? { stepSources } : {}) },
     stepMinutes,
     heartRate,
     fetched: [...done],
@@ -150,25 +165,45 @@ export async function syncActivity(
   };
 }
 
-/** Days from one batch: steps per day, and sitting with sleep cut out, split at local midnight. */
+/**
+ * Days from one batch: steps per day, and sitting with sleep cut out, split at local midnight.
+ * Steps come from one source a day, never several added up: a phone in your pocket counts the
+ * same steps as the tracker on your wrist. The tracker wins; without one, whoever counted most.
+ */
 export function summariseDays(
   batch: ActivityBatch,
   fromDate: string,
   toDate: string,
-): { days: DayActivity[]; stepMinutes: Record<string, [number, number][]>; hasSitting: boolean } {
+): {
+  days: DayActivity[];
+  stepMinutes: Record<string, [number, number][]>;
+  hasSitting: boolean;
+  stepSources: { used: string[]; ignored: string[] };
+} {
   const inRange = (date: string) => date >= fromDate && date <= toDate;
-  // One count per minute: the highest, should two sources report the same minute.
-  const byMinute = new Map<number, { count: number; date: string }>();
+  const perDay = new Map<string, Map<string, { wearable: boolean; minutes: Map<number, number> }>>();
   for (const s of batch.steps) {
     if (!inRange(s.date)) continue;
-    const seen = byMinute.get(s.t);
-    if (!seen || s.count > seen.count) byMinute.set(s.t, { count: s.count, date: s.date });
+    let sources = perDay.get(s.date);
+    if (!sources) perDay.set(s.date, (sources = new Map()));
+    const key = s.source ?? "";
+    let src = sources.get(key);
+    if (!src) sources.set(key, (src = { wearable: Boolean(s.wearable), minutes: new Map() }));
+    // The same minute twice from one source is one minute.
+    src.minutes.set(s.t, Math.max(src.minutes.get(s.t) ?? 0, s.count));
   }
   const steps = new Map<string, number>();
   const stepMinutes: Record<string, [number, number][]> = {};
-  for (const [t, s] of [...byMinute].sort((a, b) => a[0] - b[0])) {
-    steps.set(s.date, (steps.get(s.date) ?? 0) + s.count);
-    if (s.count > 0) (stepMinutes[s.date] ??= []).push([t, s.count]);
+  const used = new Set<string>();
+  const seen = new Set<string>();
+  const total = (src: { minutes: Map<number, number> }) => [...src.minutes.values()].reduce((a, c) => a + c, 0);
+  for (const [date, sources] of perDay) {
+    const [key, chosen] = [...sources].sort(([, a], [, b]) => Number(b.wearable) - Number(a.wearable) || total(b) - total(a))[0];
+    used.add(key);
+    for (const k of sources.keys()) seen.add(k);
+    steps.set(date, total(chosen));
+    const minutes = [...chosen.minutes].filter(([, c]) => c > 0).sort((a, b) => a[0] - b[0]);
+    if (minutes.length > 0) stepMinutes[date] = minutes;
   }
 
   const sits = new Map<string, [number, number][]>();
@@ -185,6 +220,7 @@ export function summariseDays(
     days: dates.map((date) => ({ date, steps: steps.has(date) ? steps.get(date)! : null, sits: sits.get(date) ?? [] })),
     stepMinutes,
     hasSitting: batch.sitting.length > 0,
+    stepSources: { used: [...used].filter(Boolean), ignored: [...seen].filter((k) => k && !used.has(k)) },
   };
 }
 

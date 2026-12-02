@@ -116,6 +116,10 @@ export interface StepMinute {
   count: number;
   /** Local calendar date of the minute, YYYY-MM-DD. */
   date: string;
+  /** Who counted them (e.g. "Fitbit Air", or a phone), so two sources are never added together. */
+  source?: string;
+  /** Counted by something worn (tracker, watch), not a phone. */
+  wearable?: boolean;
 }
 
 /** A stretch of time: sitting still, or asleep. */

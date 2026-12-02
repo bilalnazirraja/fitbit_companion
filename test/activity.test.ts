@@ -5,7 +5,7 @@ import { activityLines } from "../src/ai/prompts.ts";
 import { InputError } from "../src/journal/entries.ts";
 import { isUnchanged, parseWalk } from "../src/journal/walks.ts";
 import { googleHealthProvider, parseExercise, parseSedentary, parseSteps } from "../src/sources/google-health/provider.ts";
-import { summariseDays, walkKind } from "../src/sync/activity-sync.ts";
+import { ACTIVITY_VERSION, summariseDays, syncActivity, walkKind } from "../src/sync/activity-sync.ts";
 
 const MIN = 60_000;
 const H = 3_600_000;
@@ -14,7 +14,7 @@ const OFFSET_MIN = 300; // UTC+5
 test("parses steps, sitting stretches, and a walk's distance, steps, splits and GPS", () => {
   assert.deepEqual(
     parseSteps({ steps: { interval: { startTime: "2026-11-30T19:30:00Z", endTime: "2026-11-30T19:31:00Z", startUtcOffset: "18000s" }, count: "42" } }),
-    { t: Date.parse("2026-11-30T19:30:00Z"), count: 42, date: "2026-12-01" },
+    { t: Date.parse("2026-11-30T19:30:00Z"), count: 42, date: "2026-12-01", source: "", wearable: false },
     "the local date: 00:30 on the 1st in UTC+5",
   );
   assert.deepEqual(parseSedentary({ sedentaryPeriod: { interval: { startTime: "2026-12-01T04:00:00Z", endTime: "2026-12-01T05:10:00Z", startUtcOffset: "18000s" } } }), {
@@ -62,11 +62,12 @@ test("asks for steps, sitting and sleep by local date", async () => {
   await provider.activity!("2026-11-30", "2026-12-01");
   assert.deepEqual(
     seen.map((s) => s.type),
-    ["steps", "sedentary-period", "sleep"],
+    ["steps", "steps", "sedentary-period", "sleep"],
+    "no steps from wearables alone, so every source is asked",
   );
   assert.equal(seen[0].filter, 'steps.interval.civil_start_time >= "2026-11-30" AND steps.interval.civil_start_time < "2026-12-02"');
-  assert.equal(seen[1].filter, 'sedentary_period.interval.civil_start_time >= "2026-11-30" AND sedentary_period.interval.civil_start_time < "2026-12-02"');
-  assert.equal(seen[2].filter, 'sleep.interval.civil_end_time >= "2026-11-30" AND sleep.interval.civil_end_time < "2026-12-03"', "tonight's sleep ends tomorrow");
+  assert.equal(seen[2].filter, 'sedentary_period.interval.civil_start_time >= "2026-11-30" AND sedentary_period.interval.civil_start_time < "2026-12-02"');
+  assert.equal(seen[3].filter, 'sleep.interval.civil_end_time >= "2026-11-30" AND sleep.interval.civil_end_time < "2026-12-03"', "tonight's sleep ends tomorrow");
 });
 
 test("sitting has sleep cut out and is split at local midnight; a minute counted twice counts once", () => {
@@ -92,6 +93,75 @@ test("sitting has sleep cut out and is split at local midnight; a minute counted
     { date: "2026-12-01", steps: 40, sits: [[420, 480], [780, 825]] },
   ]);
   assert.deepEqual(out.stepMinutes, { "2026-12-01": [[d1 + 8 * H, 40]] }, "only minutes with steps are kept");
+});
+
+test("steps come from one source a day: a phone counting the same walk is never added on top", () => {
+  const d1 = Date.parse("2026-12-01T00:00:00Z") - OFFSET_MIN * MIN;
+  const walk = d1 + 18 * H;
+  const tracker = Array.from({ length: 30 }, (_, i) => ({ t: walk + i * MIN, count: 110, date: "2026-12-01", source: "Fitbit Air", wearable: true }));
+  // The phone counts the same walk, its minutes 25 seconds out of step with the tracker's, plus a few more.
+  const phone = Array.from({ length: 34 }, (_, i) => ({ t: walk + 25_000 + i * MIN, count: 105, date: "2026-12-01", source: "Pixel 8", wearable: false }));
+  // The next day only the phone was carried (the tracker was charging).
+  const nextDay = [{ t: d1 + 34 * H, count: 900, date: "2026-12-02", source: "Pixel 8", wearable: false }];
+  const out = summariseDays({ steps: [...phone, ...tracker, ...nextDay], sitting: [], sleep: [] }, "2026-12-01", "2026-12-02");
+  assert.deepEqual(
+    out.days.map((d) => [d.date, d.steps]),
+    [
+      ["2026-12-01", 3300],
+      ["2026-12-02", 900],
+    ],
+    "the tracker's 3,300, not 3,300 + 3,570",
+  );
+  assert.equal(out.stepMinutes["2026-12-01"].length, 30, "the walk's minutes are the tracker's");
+  assert.deepEqual(out.stepSources, { used: ["Fitbit Air", "Pixel 8"], ignored: [] });
+  const sameDay = summariseDays({ steps: [...phone, ...tracker], sitting: [], sleep: [] }, "2026-12-01", "2026-12-01");
+  assert.deepEqual(sameDay.stepSources, { used: ["Fitbit Air"], ignored: ["Pixel 8"] });
+});
+
+test("asks Google for the tracker's steps alone, and copes when it can't say", async () => {
+  const asked: (string | undefined)[] = [];
+  const point = (source: { formFactor: string; displayName: string }, count: number) => ({
+    dataSource: { platform: source.formFactor === "PHONE" ? "HEALTH_CONNECT" : "FITBIT", device: source },
+    steps: { interval: { startTime: "2026-12-01T13:00:00Z", endTime: "2026-12-01T13:01:00Z", startUtcOffset: "18000s" }, count: String(count) },
+  });
+  const provider = googleHealthProvider({
+    listAll: async (type, _filter, _size, extra) => {
+      if (type !== "steps") return [];
+      asked.push(extra?.dataSourceFamily);
+      if (extra?.dataSourceFamily) throw new Error("Google Health API returned 400 for steps.");
+      return [point({ formFactor: "PHONE", displayName: "Pixel 8" }, 90), point({ formFactor: "FITNESS_BAND", displayName: "Fitbit Air" }, 80)];
+    },
+  });
+  const batch = await provider.activity!("2026-12-01", "2026-12-01");
+  assert.deepEqual(asked, ["users/me/dataSourceFamilies/google-wearables", undefined], "wearables first, then every source");
+  assert.deepEqual(
+    batch.steps.map((s) => [s.source, s.wearable]),
+    [
+      ["Pixel 8", false],
+      ["Fitbit Air", true],
+    ],
+  );
+});
+
+test("days worked out the old way are fetched again once, back to a month", async () => {
+  const asked: string[] = [];
+  const provider = {
+    id: "test",
+    recordings: async () => [],
+    heartRate: async () => [],
+    activity: async (from: string, to: string) => {
+      asked.push(`${from}..${to}`);
+      return { steps: [{ t: Date.parse("2026-12-01T06:00:00Z"), count: 10_000, date: "2026-12-01", source: "Fitbit Air", wearable: true }], sitting: [], sleep: [] };
+    },
+  };
+  const now = Date.parse("2026-12-20T12:00:00Z");
+  const doubled = { since: "2026-11-30", syncedAt: 0, days: [{ date: "2026-12-01", steps: 20_400, sits: [] }], walks: [] };
+  const fixed = await syncActivity(provider, doubled, { heartRate: [], fetched: [] }, { now, since: "2026-11-30" });
+  assert.equal(asked[0], "2026-11-29..2026-12-21", "from the start again (the day before, for overnight sits)");
+  assert.equal(fixed.activity.days.find((d) => d.date === "2026-12-01")!.steps, 10_000);
+  assert.equal(fixed.activity.version, ACTIVITY_VERSION);
+  await syncActivity(provider, fixed.activity, { heartRate: [], fetched: [] }, { now, since: "2026-11-30" });
+  assert.equal(asked[1], "2026-12-16..2026-12-21", "after that, only the last few days");
 });
 
 test("a walk the tracker spotted is suggested from its pace, steps and stops", () => {

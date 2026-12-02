@@ -14,6 +14,8 @@ import type { DataPoint, GoogleHealthClient } from "./client.ts";
 
 const DAY = 86_400_000;
 export const PROVIDER_ID = "google-health";
+/** Data from Google's own trackers and watches only (Fitbit, Pixel Watch), not phones or other apps. */
+const WEARABLES = "users/me/dataSourceFamilies/google-wearables";
 
 /** RFC 3339 UTC with seconds, as the filter grammar expects. */
 export const isoTime = (t: number) => new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -101,7 +103,23 @@ export function parseExercise(dp: DataPoint): Recording | null {
   };
 }
 
-/** Steps in one interval (a minute, at the API's resolution). */
+const WORN = new Set(["FITNESS_BAND", "WATCH", "RING"]);
+
+/** Who recorded a data point: a name for its source, and whether it's worn (tracker, watch) rather than a phone. */
+export function sourceOf(dp: DataPoint): { source: string; wearable: boolean } {
+  const ds = (dp.dataSource ?? {}) as Obj;
+  const device = (ds.device ?? {}) as Obj;
+  const form = typeof device.formFactor === "string" ? device.formFactor : "";
+  const plain = (v: unknown) => (typeof v === "string" && v ? v.toLowerCase().replace(/_/g, " ") : "");
+  const source =
+    (typeof device.displayName === "string" && device.displayName) ||
+    [device.manufacturer, plain(form)].filter((v) => typeof v === "string" && v).join(" ") ||
+    (typeof ds.application?.packageName === "string" && ds.application.packageName) ||
+    plain(ds.platform);
+  return { source, wearable: WORN.has(form) || (ds.platform === "FITBIT" && form !== "PHONE") };
+}
+
+/** Steps in one interval (a minute, at the API's resolution), with who counted them. */
 export function parseSteps(dp: DataPoint): StepMinute | null {
   const s = dp.steps as Obj | undefined;
   const t = Date.parse(s?.interval?.startTime ?? "");
@@ -109,7 +127,7 @@ export function parseSteps(dp: DataPoint): StepMinute | null {
   if (!s || !Number.isFinite(t) || count === undefined) return null;
   const offset = parseDuration(s.interval.startUtcOffset);
   const date = civilDate(s.interval.civilStartTime?.date) ?? isoDate(t + (Number.isFinite(offset) ? offset : 0));
-  return { t, count, date };
+  return { t, count, date, ...sourceOf(dp) };
 }
 
 function parseStretch(interval: Obj | undefined): Stretch | null {
@@ -219,9 +237,18 @@ export function googleHealthProvider(client: GoogleHealthClient, log: (msg: stri
     async activity(fromDate: string, toDate: string) {
       const civil = (field: string, until: string) => `${field} >= "${fromDate}" AND ${field} < "${until}"`;
       const dayAfter = isoDate(Date.parse(toDate) + DAY);
-      const steps = await optional("steps", async () =>
-        (await client.listAll("steps", civil("steps.interval.civil_start_time", dayAfter), 10_000)).map(parseSteps).filter(nonNull),
-      );
+      const stepsFilter = civil("steps.interval.civil_start_time", dayAfter);
+      // Your tracker's steps alone: with every source, a phone counting the same walk doubles them.
+      let steps: StepMinute[] = [];
+      try {
+        steps = (await client.listAll("steps", stepsFilter, 10_000, { dataSourceFamily: WEARABLES })).map(parseSteps).filter(nonNull);
+      } catch (err) {
+        log(`Steps from wearables alone weren't available: ${(err as Error).message.split("\n")[0]}`);
+      }
+      // Otherwise every source, and one is picked per day (see summariseDays).
+      if (steps.length === 0) {
+        steps = await optional("steps", async () => (await client.listAll("steps", stepsFilter, 10_000)).map(parseSteps).filter(nonNull));
+      }
       const sitting = await optional("sitting time", async () =>
         (await client.listAll("sedentary-period", civil("sedentary_period.interval.civil_start_time", dayAfter), 10_000))
           .map(parseSedentary)

@@ -227,7 +227,16 @@ function stepsMonthCard(dates) {
       ["swatch", "var(--c-win-fill)", "In workouts"],
       ["line", "var(--md-on-surface-variant)", "Your average"],
     ]),
+    stepSourceNote(),
   );
+}
+
+/** Who counted the steps; another counter (a phone) is named but never added on top. */
+function stepSourceNote() {
+  const src = activity() && activity().stepSources;
+  if (!src || !src.used.length) return null;
+  const also = src.ignored.length ? ` ${src.ignored.join(", ")} counted them too; that's left out, so nothing is counted twice.` : "";
+  return h("p", { class: "body-small muted", style: "margin-top:8px", text: `Steps counted by ${src.used.join(", ")}.${also}` });
 }
 
 // ---------- walks and runs: what's improving ----------

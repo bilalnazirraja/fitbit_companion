@@ -16,7 +16,8 @@ const iso = (t: number) => new Date(t).toISOString();
 
 /** Everyday activity the fake Google Health API serves (a tracker on UTC+5). */
 interface FakeActivity {
-  steps: { t: number; count: number }[];
+  /** `phone`: counted by the phone too (Google Health keeps every source). */
+  steps: { t: number; count: number; phone?: boolean }[];
   sitting: { start: number; end: number }[];
   sleep: { start: number; end: number }[];
   walks: { id: string; type: string; start: number; end: number; distanceM: number; steps: number; hasGps?: boolean }[];
@@ -87,10 +88,16 @@ function fakeInternet(wearable: WearableData, activity?: FakeActivity) {
         });
       }
       if (type === "steps") {
+        const wearablesOnly = (url.searchParams.get("dataSourceFamily") ?? "").endsWith("/google-wearables");
         return Response.json({
           dataPoints: (activity?.steps ?? [])
-            .filter((s) => local(s.t) >= from && local(s.t) < to)
-            .map((s) => ({ steps: { interval: interval(s.t, s.t + 60_000), count: String(s.count) } })),
+            .filter((s) => local(s.t) >= from && local(s.t) < to && !(wearablesOnly && s.phone))
+            .map((s) => ({
+              dataSource: s.phone
+                ? { platform: "HEALTH_CONNECT", device: { formFactor: "PHONE", displayName: "Pixel 8" } }
+                : { platform: "FITBIT", device: { formFactor: "FITNESS_BAND", displayName: "Fitbit Air" } },
+              steps: { interval: interval(s.t, s.t + 60_000), count: String(s.count) },
+            })),
         });
       }
       if (type === "sedentary-period") {
@@ -519,7 +526,14 @@ test("steps, sitting, walks and runs sync, and walks can be sorted, retimed, add
   const run = walk + 40 * MIN;
   const minutes = (from: number, n: number, count: number) => Array.from({ length: n }, (_, i) => ({ t: from + i * MIN, count }));
   const activity: FakeActivity = {
-    steps: [...minutes(y0 + 8 * H, 10, 50), ...minutes(y0 + 12 * H, 20, 100), ...minutes(walk, 30, 110), ...minutes(run, 20, 170)],
+    steps: [
+      ...minutes(y0 + 8 * H, 10, 50),
+      ...minutes(y0 + 12 * H, 20, 100),
+      ...minutes(walk, 30, 110),
+      ...minutes(run, 20, 170),
+      // The phone in your pocket counted the walk too, its minutes out of step with the tracker's.
+      ...minutes(walk + 20_000, 30, 108).map((s) => ({ ...s, phone: true })),
+    ],
     sitting: [
       { start: y0 - 2 * H, end: y0 + 7 * H },
       { start: y0 + 9 * H, end: y0 + 11 * H },
@@ -543,7 +557,8 @@ test("steps, sitting, walks and runs sync, and walks can be sorted, retimed, add
   assert.match(synced.message, /2 walks and runs/);
   const data = ((await (await open("/api/data")).json()) as { data: { activity: any } }).data;
   const day = data.activity.days.find((d: { date: string }) => d.date === yesterday);
-  assert.equal(day.steps, 9200, "the whole day's steps");
+  assert.equal(day.steps, 9200, "the whole day's steps, from the tracker alone (the phone's aren't added)");
+  assert.deepEqual(data.activity.stepSources.used, ["Fitbit Air"]);
   assert.deepEqual(day.sits, [[390, 420], [540, 660], [840, 880]], "sitting with sleep cut out, in local minutes");
   assert.equal(day.sitMinutes, 190);
   assert.equal(day.longestSit, 120);
